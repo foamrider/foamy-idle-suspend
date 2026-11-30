@@ -15,21 +15,22 @@ sys.path.insert(0, str(KIT / "preview"))
 import harness
 import hostenv
 
-# Short names: Quickshell's IPC socket lives under XDG_RUNTIME_DIR, and a Unix
-# socket path longer than 107 bytes fails ("Failed to start IPC server").
-base = pathlib.Path(tempfile.mkdtemp(prefix="fis-"))
+# Sockets live in hostenv.socket_dir() so XDG_RUNTIME_DIR fits Unix's 107-byte
+# sun_path limit even when TMPDIR is long ("Failed to start IPC server").
+base = pathlib.Path(tempfile.mkdtemp(prefix=f"foamy-idle-suspend-{os.getpid()}-"))
+sockets = hostenv.socket_dir("foamy-idle-suspend-s-")
 app = base / "app"
 app.mkdir()
 mock = app / "mocks"
 mock.mkdir()
 bin_dir = base / "bin"
 bin_dir.mkdir()
-runtime = base / "r"
+runtime = sockets / "runtime"
 runtime.mkdir(mode=0o700)
 config = base / ".config/omarchy/shell.json"
 config.parent.mkdir(parents=True)
+# Leave indicators uncreated at startup so late creation of stay-awake is tested.
 state_dir = base / ".local/state/omarchy/indicators"
-state_dir.mkdir(parents=True)
 calls = base / "calls"
 commons = pathlib.Path(os.environ.get("FOAMY_TEST_COMMONS", "/usr/share/omarchy/shell/Commons"))
 (app / "Commons").symlink_to(commons, target_is_directory=True)
@@ -207,6 +208,7 @@ case $name in
       while [[ -e $home/state-hold ]]; do sleep 0.02; done
     fi
     echo "$answer"
+    echo x >> "$home/state-reads"
     # Then more than the service keeps (see the wrappers below).
     if [[ -e $home/flood-omarchy ]]; then printf '%8192s\n' ''; fi ;;
   busctl)
@@ -245,13 +247,20 @@ case $name in
   systemctl)
     json "$@"
     [[ -e $home/hang-sleep ]] && exec sleep 30
+    if [[ -e $home/sleep-hold ]]; then
+      : > "$home/sleep-held"
+      while [[ -e $home/sleep-hold ]]; do sleep 0.02; done
+    fi
     sleep 0.1
     # The next attempt must lock again.
     rm -f "$home/locked" "$home/lock-requested"
     if [[ -e $home/fail-sleep ]]; then
+      reason=$(< "$home/fail-sleep")
       # "flood": an error line, then more than the service keeps.
-      if [[ $(< "$home/fail-sleep") == flood ]]; then
+      if [[ $reason == flood ]]; then
         printf 'mock sleep refused.\n%8192s\n' '' >&2
+      elif [[ -n $reason ]]; then
+        printf '%s\n' "$reason" >&2
       else
         printf 'mock sleep unavailable.\nPlease retry operation after closing inhibitors.\n' >&2
       fi
@@ -295,6 +304,7 @@ env = hostenv.isolate(
         QT_STYLE_OVERRIDE="Fusion",
     ),
     base,
+    session_bus=f"unix:path={sockets}/no-session-bus",
 )
 env["PATH"] = str(bin_dir) + ":" + env["PATH"]
 # Temporary XDG directories too: 4.5's Commons reads the language from the
@@ -304,6 +314,9 @@ env.update(
     XDG_STATE_HOME=str(base / ".local/state"),
     XDG_CACHE_HOME=str(base / ".cache"),
     XDG_DATA_HOME=str(base / ".local/share"),
+    DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={sockets}/no-system-bus",
+    PULSE_SERVER=f"unix:{sockets}/no-pulse",
+    PIPEWIRE_REMOTE=f"{sockets}/no-pipewire",
 )
 env.pop("OMARCHY_LANGUAGE_FILE", None)
 
@@ -338,16 +351,22 @@ def status():
 # seconds under load while idle retries keep sleeping (700 ms apart here), so
 # a wait for "slept again" counts at least one more call, never exactly one.
 def wait_for(predicate, timeout=30, message="Timed out"):
+    if isinstance(timeout, str):
+        timeout, message = 30, timeout
+    last = None
+
     def ready():
+        nonlocal last
         try:
-            value = status()
-        except (ValueError, subprocess.SubprocessError):
+            last = status()
+        except (ValueError, subprocess.SubprocessError) as error:
+            last = error
             return None
-        return value if predicate(value) else None
+        return last if predicate(last) else None
 
     value = harness.wait_for(ready, timeout, stop=stopped)
     if value is None:
-        raise AssertionError(message + ": " + str(status()))
+        raise AssertionError(f"{message}: {last}")
     return value
 
 
@@ -369,7 +388,9 @@ def sleep_calls():
 
 
 def notes():
-    return [line[-2] for line in recorded("notify-send")]
+    calls_made = recorded("notify-send")
+    assert all(line[-3] == "--" for line in calls_made), ("notify-send called without --", calls_made)
+    return [line[-2] for line in calls_made]
 
 
 # Failure backoff in this test (retryBaseMs 700): a status poll can be slower
@@ -398,6 +419,12 @@ passed = False
 process = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
 try:
     value = wait_for(lambda s: s["enabled"] and s["chassisLoaded"] and s["actionSupport"])
+    try:
+        wait_for(lambda _s: False, 0, None)
+    except AssertionError as timeout_err:
+        assert "None:" in str(timeout_err), timeout_err
+    else:
+        raise AssertionError("wait_for did not raise AssertionError on timeout")
     assert value["policy"]["batteryTimeoutSec"] == 900 and value["policy"]["acTimeoutSec"] is None
     assert (
         value["policy"]["suspendAction"] == "auto"
@@ -773,29 +800,84 @@ try:
     bodies = [line[-1] for line in recorded("notify-send") if line[-2] == "Automatic sleep failed"]
     assert bodies == ["mock sleep unavailable. It tries again while the computer stays idle."], bodies
     assert sleep_calls()[-1] == ["systemctl", "suspend"]
-    # Input resets the streak and stops the retry. The input call returns the
-    # status from right before the input: it proves something only when no
-    # attempt ran then and a retry was waiting. On a slow machine the retry
-    # can start first, and the failing request then counts a new failure
-    # after the input; such a try is repeated with the machine idle again.
-    tries = []
-    for _ in range(4):
-        before = json.loads(ipc("test", "input", False))
-        if before["phase"] == "idle" and before["retryScheduled"] and before["failureStreak"] >= 2:
-            break
-        tries.append(before["phase"])
-        ipc("test", "state", False, True, False)
-        wait_for(lambda s: s["failureStreak"] >= 2 and s["retryScheduled"])
-    else:
-        raise AssertionError("a retry was running at every input, phases: " + str(tries))
-    # Nothing runs and no timer is left, so this status is stable.
-    value = status()
+    # Input resets the streak and stops the retry, even if a retry was already in flight.
+    ipc("test", "input", False)
+    value = wait_for(lambda s: s["phase"] == "idle", message="failing attempt did not finish after input")
     assert value["failureStreak"] == 0, ("input did not reset the failure streak", value)
     assert not value["retryScheduled"], ("input did not stop the retry", value)
     active(False)
+    # Untrusted systemctl stderr (including caller-controlled inhibitor who/why):
+    # leading '-' must not inject notify-send options ("--"), control/bidi chars
+    # are stripped, and '&', '<', '>' are escaped for notification markup while
+    # status keeps readable plain text.
+    (base / "fail-sleep").write_text(
+        '--icon=evil <a href="https://evil.example">click</a> & <b>bold</b>\u202e\u2066\u200f\u061c\x07\x1b.\nsecond'
+    )
+    ipc("test", "state", False, True, False)
+    value = wait_for(
+        lambda s: (
+            s["lastError"] == '--icon=evil <a href="https://evil.example">click</a> & <b>bold</b>.'
+            and s["retryScheduled"]
+        ),
+        message="control/bidi stripping or plain-text lastError failed",
+    )
+    wait_for(lambda _s: notes().count("Automatic sleep failed") == 2)
+    last_failed = [line for line in recorded("notify-send") if line[-2] == "Automatic sleep failed"][-1]
+    assert last_failed[-3] == "--", last_failed
+    assert (
+        last_failed[-1]
+        == '--icon=evil &lt;a href="https://evil.example"&gt;click&lt;/a&gt; &amp; &lt;b&gt;bold&lt;/b&gt;. It tries again while the computer stays idle.'
+    ), last_failed
+    active(False)
+    (base / "fail-sleep").unlink()
+    # Active-user wake during a failing lock must not record a failure, arm a
+    # retry, or suppress the failure alert on the next genuine idle cycle.
+    lock_notes = notes().count("Screen didn't lock")
+    hold.touch()
+    ipc("test", "state", False, True, False)
+    wait_for(lambda s: s["phase"] == "locking" and (base / "lock-requested").exists())
+    ipc("test", "state", False, False, False)
+    (base / "lock-reply").write_text("missing-pam")
+    (base / "lock-requested").unlink()
+    hold.unlink()
+    value = wait_for(lambda s: s["phase"] == "idle")
+    assert value["failureStreak"] == 0 and not value["retryScheduled"], value
+    time.sleep(0.2)
+    assert notes().count("Screen didn't lock") == lock_notes, "notified lock failure after user woke up"
+    ipc("test", "state", False, True, False)
+    wait_for(lambda s: s["failureStreak"] >= 1 and s["retryScheduled"])
+    wait_for(
+        lambda _s: notes().count("Screen didn't lock") == lock_notes + 1,
+        message="wake during a failing lock suppressed the next idle cycle's failure alert",
+    )
+    (base / "lock-reply").unlink()
+    active(False)
+    # Active-user wake during a failing suspend must not record a failure, arm a
+    # retry, or suppress the failure alert on the next genuine idle cycle.
+    sleep_notes = notes().count("Automatic sleep failed")
+    sleep_hold = base / "sleep-hold"
+    sleep_held = base / "sleep-held"
+    (base / "fail-sleep").touch()
+    sleep_hold.touch()
+    ipc("test", "state", False, True, False)
+    wait_for(lambda s: s["phase"] == "suspending" and sleep_held.exists())
+    ipc("test", "state", False, False, False)
+    sleep_hold.unlink()
+    sleep_held.unlink()
+    value = wait_for(lambda s: s["phase"] == "idle")
+    assert value["failureStreak"] == 0 and not value["retryScheduled"], value
+    time.sleep(0.2)
+    assert notes().count("Automatic sleep failed") == sleep_notes, "notified suspend failure after user woke up"
+    ipc("test", "state", False, True, False)
+    wait_for(lambda s: s["failureStreak"] >= 1 and s["retryScheduled"])
+    wait_for(
+        lambda _s: notes().count("Automatic sleep failed") == sleep_notes + 1,
+        message="wake during a failing suspend suppressed the next idle cycle's failure alert",
+    )
+    active(False)
     (base / "fail-sleep").unlink()
     print(
-        "PASS: no sleep action notifies once per configuration; unavailable action falls back to suspend with a notification, once more after suspendAction is set away and back; failed sleep notifies once with the first line of its error and backs off; input resets the failure streak and stops the retry"
+        "PASS: no sleep action notifies once per configuration; unavailable action falls back to suspend with a notification, once more after suspendAction is set away and back; failed sleep sanitizes/escapes stderr and notifies once with -- and backoff; wake during failing lock/suspend does not suppress the next idle cycle's alert"
     )
 
     # A sleep request that never ends: the watchdog stops it and reports it
@@ -926,6 +1008,23 @@ try:
     wait_for(lambda s: s["phase"] == "idle" and s["failureStreak"] == 0 and s["lastError"] == "")
     active(False)
     # The Stay awake read: the state stays unknown, so sleep stays off.
+    # Unrelated indicator directory writes keep stayAwakeStateKnown true while
+    # re-probing, so IdleMonitor is not disarmed/re-armed on unrelated writes.
+    state_reads = base / "state-reads"
+    for write_op in (
+        lambda: (state_dir.mkdir(parents=True, exist_ok=True), (state_dir / "unrelated").touch()),
+        lambda: (state_dir / "unrelated").unlink(),
+    ):
+        arms = int(ipc("test", "arms"))
+        before_reads = len(state_reads.read_text()) if state_reads.exists() else 0
+        write_op()
+        assert harness.wait_for(
+            lambda before_reads=before_reads: state_reads.exists() and len(state_reads.read_text()) > before_reads,
+            30,
+            stop=stopped,
+        ), "indicator directory write was not observed after missing startup indicators directory"
+        wait_for(lambda s: s["enabled"] and s["stayAwake"] is False)
+        assert int(ipc("test", "arms")) == arms, "unrelated indicator write reset stayAwakeStateKnown and re-armed"
     flood("omarchy").touch()
     (state_dir / "refresh").touch()
     value = wait_for(lambda s: s["stayAwake"] is None and s["lastError"] != "")
@@ -936,6 +1035,10 @@ try:
     print(
         "PASS: a reply past the 4096-character bound is no answer, and the next check reads its own: an inhibitor check defers, an action probe answers for no action, a lock is not secure, a Stay awake read keeps sleep off; systemctl's error past the bound shows its first line, the next failure its own; a failed inhibitor check shows its own error"
     )
+    # Recreating indicators/stay-awake even after indicators/ was absent at
+    # startup or removed at runtime is detected without restarting the shell.
+    shutil.rmtree(state_dir)
+    wait_for(lambda _s: state_dir.is_dir(), message="removed indicators directory was not re-established")
     awake = state_dir / "stay-awake"
     awake.touch()
     wait_for(lambda s: s["stayAwake"] is True and not s["enabled"])
@@ -1152,18 +1255,33 @@ try:
         assert ipc("test", "fireChassisRetry") == "ok", "no chassis check was due"
 
     # It fails at shell start and answers when asked again: a laptops-only
-    # policy turns on without a shell restart, and no retry is left.
+    # policy turns on without a shell restart, and no retry is left. An
+    # unavailable suspendAction whose actionChoice was evaluated while
+    # sleepActive was false still shows its fallback notice once chassis
+    # answers and sleepActive turns true.
     process.stop()
+    write_config(suspendAction="hibernate")
+    hib_notes = notes().count("hibernate isn't available")
     chassis_failures.write_text("1")
     process = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
-    value = wait_for(lambda s: s["chassisLoaded"] and s["configValid"] and s["stayAwake"] is False)
-    assert not value["enabled"] and value["lastError"] == "Could not get property: Connection timed out", value
+    value = wait_for(
+        lambda s: s["chassisLoaded"] and s["configValid"] and s["stayAwake"] is False and s["actionSupport"]
+    )
+    assert not value["enabled"] and value["actionFallback"], value
+    assert value["lastError"] == "Could not get property: Connection timed out", value
+    assert notes().count("hibernate isn't available") == hib_notes, "inert policy notified action fallback"
     assert chassis_retry() == "60000", "a failed chassis check is not asked again after a minute: " + chassis_retry()
     fire_chassis_retry()
     value = wait_for(lambda s: s["isLaptop"], message="the chassis check asked again didn't count")
     assert value["enabled"] and value["chassis"] == "laptop", value
     assert value["lastError"] == "", ("the error stayed after a chassis check answered", value)
     assert chassis_retry() == "none", "a chassis check that answered left a retry"
+    wait_for(
+        lambda _s: notes().count("hibernate isn't available") == hib_notes + 1,
+        5,
+        message="unavailable suspendAction fallback notice was skipped when sleepActive turned true after actionChoice",
+    )
+    write_config()
     # It fails at start, then gives a reply past the bound, then another
     # error, then answers: a reply past the bound fails like any other, its
     # start not read as the chassis, and each check reads only its own output.
@@ -1221,6 +1339,7 @@ try:
 finally:
     process.stop()
     log.close()
+    shutil.rmtree(sockets, ignore_errors=True)
     if passed:
         shutil.rmtree(base)
     else:

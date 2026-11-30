@@ -137,13 +137,23 @@ function parseActionSupport(text) {
 }
 
 // A command's error output as status (lastError) and notifications show it:
-// the first line, at most 200 characters, ending in "…" when cut. Counted in
-// code points, so a cut never splits a character. Spread, not Array.from:
-// Quickshell's engine gives UTF-16 units for Array.from(string).
+// the first line, at most 200 characters, ending in "…" when cut. Control
+// and Unicode Bidi_Control characters are stripped first so external stderr
+// (such as a logind inhibitor's who/why) cannot spoof text direction or hide
+// behind invisible padding. Counted in code points, so a cut never splits a
+// character. Spread, not Array.from: Quickshell's engine gives UTF-16 units
+// for Array.from(string).
 function errorLine(text) {
-  var line = String(text || "").trim().split("\n")[0].trim()
+  var cleaned = String(text || "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+  var line = cleaned.trim().split(/[\r\n\u2028\u2029]/)[0].replace(/\t/g, " ").trim()
   var chars = [...line]
   return chars.length > 200 ? chars.slice(0, 199).join("") + "…" : line
+}
+
+// Escape Desktop Notifications body markup characters so untrusted error text
+// renders literally in notification daemons that parse Pango/HTML markup.
+function escapeMarkup(text) {
+  return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
 // Whether a command run as `timeout --kill-after=1s <limit> <command>` was
@@ -218,6 +228,6 @@ if (typeof module !== "undefined") module.exports = {
   sameConfiguration: sameConfiguration, parsesAsJson: parsesAsJson, mediaPlaying: mediaPlaying,
   blockedByInhibitor: blockedByInhibitor, chooseAction: chooseAction, retryDelayMs: retryDelayMs,
   sleptDuring: sleptDuring, parseActionSupport: parseActionSupport, readBlockInhibited: readBlockInhibited,
-  errorLine: errorLine,
+  errorLine: errorLine, escapeMarkup: escapeMarkup,
   ACTIONS: ACTIONS, CHOICES: CHOICES, CAN_METHODS: CAN_METHODS
 }

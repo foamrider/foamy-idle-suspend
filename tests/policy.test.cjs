@@ -217,12 +217,25 @@ test('command error output is cut to its first line and 200 characters, marked w
     [' \n\n ', ''],
     ['  Call to Suspend failed: Access denied\n', 'Call to Suspend failed: Access denied'],
     ['Operation inhibited by "backup".\nPlease retry operation after closing inhibitors.\n', 'Operation inhibited by "backup".'],
+    ['first line\r\nsecond line', 'first line'],
+    ['col1\tcol2', 'col1 col2'],
+    ['\x00\x07\x08\x1b\x7f\x85\x9b\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069  spoofed\u202etxt\x07  \nnext', 'spoofedtxt'],
+    ['\u200e'.repeat(250) + 'visible error', 'visible error'],
     ['x'.repeat(200) + '\nsecond line', 'x'.repeat(200)],
     ['x'.repeat(201), 'x'.repeat(199) + '…'],
     // Code points, not UTF-16 units: the cut never leaves half a character.
     ['😴'.repeat(300), '😴'.repeat(199) + '…'],
   ])
     assert.equal(Policy.errorLine(text), line, JSON.stringify(text));
+});
+
+test('notification markup escaping neutralizes tags and entities while keeping plain text readable', () => {
+  assert.equal(Policy.escapeMarkup(undefined), '');
+  assert.equal(
+    Policy.escapeMarkup('--icon=evil <a href="https://evil.example">click</a> & <b>bold</b>'),
+    '--icon=evil &lt;a href="https://evil.example"&gt;click&lt;/a&gt; &amp; &lt;b&gt;bold&lt;/b&gt;'
+  );
+  assert.equal(Policy.escapeMarkup('&lt;tag&gt;'), '&amp;lt;tag&amp;gt;');
 });
 
 test('the manifest id is the entry parseConfig reads, and the service stays loaded', () => {
