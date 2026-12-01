@@ -284,6 +284,12 @@ Item {
       return finishAttempt("suspend-skipped", "activity before sleep")
     if (deferForMedia())
       return finishAttempt("suspend-deferred", "media playing")
+    // Keep the idle countdown armed during a read, but wait for any queued
+    // successor before committing sleep with the last known value.
+    if (stayAwakeProbe.running || root.stateRefreshPending) {
+      root.phase = "waiting-stay-awake"
+      return
+    }
     root.phase = "suspending"
     root.processError = ""
     // No polkit prompt: logind can answer "challenge" (a sleep inhibitor
@@ -610,6 +616,19 @@ Item {
     root.logEvent("idle-state-error", root.stayAwakeError)
   }
 
+  function afterStayAwakeRead() {
+    stayAwakeWatcher.reload()
+    if (root.stateRefreshPending) {
+      root.refreshStayAwakeState()
+    } else if (root.phase === "waiting-stay-awake") {
+      if (!stillIdle(root.attemptSource, root.attemptEpoch))
+        return finishAttempt("suspend-skipped", "idle policy changed during Stay awake check")
+      // The wait can outlast a lock or inhibitor change. Repeat the checks.
+      root.phase = "probing"
+      probeActions()
+    }
+  }
+
   FileView {
     id: stayAwakeParentWatcher
     path: root.stayAwakeParentDir
@@ -682,10 +701,7 @@ Item {
           root.stayAwakeFailed(String(error))
         }
       }
-      stayAwakeWatcher.reload()
-      // A change while the read was running needs another read of current state.
-      if (root.stateRefreshPending)
-        root.refreshStayAwakeState()
+      root.afterStayAwakeRead()
     }
     // Not running without an exit: `timeout` couldn't start (no exited()).
     onRunningChanged: {
@@ -693,9 +709,7 @@ Item {
         return
       exitSeen = true
       root.stayAwakeFailed("omarchy toggle idle status couldn't start")
-      stayAwakeWatcher.reload()
-      if (root.stateRefreshPending)
-        root.refreshStayAwakeState()
+      root.afterStayAwakeRead()
     }
   }
 

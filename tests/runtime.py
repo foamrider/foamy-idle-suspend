@@ -453,6 +453,44 @@ try:
     wait_for(lambda s: len(sleep_calls()) >= 2)
     active()
     print("PASS: lock then suspend, retry after a wake without input")
+
+    # Hold the probe across an idle deadline. Only its completed answer (or
+    # the answer of a queued successor) can permit sleep.
+    def idle_during_status_read(result):
+        hold = base / "state-hold"
+        held = base / "state-held"
+        awake = state_dir / "stay-awake"
+        bad = base / "bad-state"
+        count = len(sleep_calls())
+        if result == "invalid":
+            bad.touch()
+        hold.touch()
+        ipc("test", "readStayAwake")
+        wait_for(lambda _s: held.exists())
+        if result == "enabled":
+            # The held read already sampled false; the next one must decide.
+            awake.touch()
+            ipc("test", "readStayAwake")
+        ipc("test", "state", True, True, False)
+        wait_for(lambda s: s["phase"] == "waiting-stay-awake" or len(sleep_calls()) > count)
+        assert len(sleep_calls()) == count, "systemctl ran during the Stay awake read"
+        hold.unlink()
+        if result == "disabled":
+            wait_for(lambda _s: len(sleep_calls()) > count)
+        else:
+            expected = True if result == "enabled" else None
+            wait_for(lambda s: s["phase"] == "idle" and s["stayAwake"] is expected)
+            assert len(sleep_calls()) == count, "a stale Stay awake result permitted sleep"
+        active()
+        held.unlink()
+        awake.unlink(missing_ok=True)
+        bad.unlink(missing_ok=True)
+        ipc("test", "readStayAwake")
+        wait_for(lambda s: s["enabled"] and s["stayAwake"] is False)
+
+    for result in ("enabled", "invalid", "disabled"):
+        idle_during_status_read(result)
+    print("PASS: the idle deadline waits for the latest Stay awake result before sleep")
     # "auto" re-asks logind on every attempt: once hibernation is set up it
     # uses suspend-then-hibernate, and plain suspend again when it is not.
     (base / "can-CanSuspendThenHibernate").write_text("yes")
