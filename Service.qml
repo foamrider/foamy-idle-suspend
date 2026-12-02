@@ -22,12 +22,34 @@ Item {
   readonly property var batteryTimeoutSeconds: policy.batteryTimeoutSec
   readonly property var acTimeoutSeconds: policy.acTimeoutSec
   readonly property string configPath: Quickshell.env("HOME") + "/.config/omarchy/shell.json"
-  readonly property string stayAwakeStateDir: Quickshell.env("HOME") + "/.local/state/omarchy/indicators"
+  readonly property string stayAwakeParentDir: Quickshell.env("HOME") + "/.local/state/omarchy"
+  readonly property string stayAwakeStateDir: stayAwakeParentDir + "/indicators"
   readonly property bool idleEnabled: stayAwakeStateKnown && !lastStayAwake
   property bool stateRefreshPending: false
   // Deadline for `omarchy toggle idle status` (it normally answers in tens
   // of milliseconds); a hung read would otherwise keep sleep off silently.
   readonly property int stayAwakeTimeoutSec: 5
+  // Deadline for each `hostnamectl chassis` check (see checkChassis).
+  // Longer than hostnamectl's own 25 s D-Bus call timeout, so a slow
+  // systemd-hostnamed at login still answers; it stops only a probe that
+  // would never end and keep a laptops-only policy off without a reason.
+  readonly property int chassisTimeoutSec: 30
+  // A failed chassis check keeps a laptops-only policy off, and
+  // systemd-hostnamed can be slow or not up yet at login. So the check runs
+  // again 1 minute after the first failure, 5 minutes after the second and
+  // 15 minutes after the third; after the fourth, not until the shell
+  // restarts. A check that answers ends the retries.
+  readonly property var chassisRetryDelaysMs: [60000, 300000, 900000]
+  property int chassisRetries: 0
+  // Deadline for the logind inhibitor check; busctl normally answers at once.
+  readonly property int inhibitorTimeoutSec: 3
+  // The most each check keeps of a command's stdout or stderr, in UTF-16
+  // units (FoamyBoundedCollector). Every reply is a line or a few short ones
+  // (a chassis word, a small JSON object, four logind answers, one lock
+  // word), and an error shows at most the first 200 characters of its first
+  // line (Policy.errorLine), 400 units: 4096 keeps all of that. A reply cut
+  // at the bound is never read as an answer.
+  readonly property int outputLimit: 4096
   readonly property bool suspendAllowed: Policy.allowed(policy, configuration.valid, chassisLoaded, isLaptop, idleEnabled)
   readonly property bool sleepActive: Policy.active(policy, configuration.valid, chassisLoaded, isLaptop)
   readonly property bool mediaPlaying: Policy.mediaPlaying(Mpris.players.values)
@@ -46,7 +68,13 @@ Item {
   property string stayAwakeError: ""
   // The last logind inhibitor check that failed; cleared by the next good one.
   property string inhibitorError: ""
-  readonly property string lastError: configuration.error || stayAwakeError || inhibitorError || processError
+  // Why the last chassis check failed; empty once a check answers.
+  property string chassisCheckError: ""
+  // A failed chassis check keeps a laptops-only policy off: no attempt runs,
+  // so an attempt's error is older. With laptopsOnly false it keeps nothing
+  // off, and the last attempt's error comes first.
+  readonly property string lastError: configuration.error || stayAwakeError || inhibitorError || (policy.laptopsOnly ? chassisCheckError || processError : processError || chassisCheckError)
+  property bool unloading: false
   property bool stayAwakeStateKnown: false
   property bool stayAwakeObserved: false
   property bool lastStayAwake: false
@@ -55,6 +83,10 @@ Item {
   // locking, rechecking inhibitors, suspending.
   property string phase: "idle"
   property string attemptSource: ""
+  // Incremented whenever user activity resumes, so an attempt started in an
+  // earlier idle period never commits or records a failure after a wake.
+  property int idleEpoch: 0
+  property int attemptEpoch: 0
   // An idle request from the other power source that arrived while an
   // attempt was running; its monitor fires only once, so it is kept.
   property string pendingSource: ""
@@ -67,6 +99,8 @@ Item {
   // "Sleep isn't available" describes the machine, not one idle period:
   // shown once per configuration (see applyConfiguration).
   property bool unavailableNotified: false
+  // The suspendAction whose fallback notice was shown; a new suspendAction
+  // gets its own (see applyConfiguration).
   property string fallbackNotified: ""
   readonly property int retryBaseMs: 60000
   // How long systemctl may take to hand the sleep request to logind; it
@@ -98,20 +132,20 @@ Item {
   }
 
   // Everything that must still hold right before each step of an attempt.
-  function stillIdle(source) {
+  function stillIdle(source, epoch) {
     var monitor = monitorFor(source)
-    return root.suspendAllowed && source === currentSource() && monitor.enabled && monitor.isIdle
+    return !root.unloading && (epoch === undefined || epoch === root.idleEpoch) && root.suspendAllowed && source === currentSource() && monitor.enabled && monitor.isIdle
   }
 
   function notifyOnce(key, title, body, urgency) {
-    if (notified[key])
+    if (root.unloading || notified[key])
       return
     var next = {}
     for (const name in notified)
       next[name] = true
     next[key] = true
     notified = next
-    Quickshell.execDetached(["notify-send", "-a", "Foamy Idle Suspend", "-u", urgency || "normal", "-h", "string:omarchy-glyph:\u{f04b2}", title, body])
+    Quickshell.execDetached(["notify-send", "-a", "Foamy Idle Suspend", "-u", urgency || "normal", "-h", "string:omarchy-glyph:\u{f04b2}", "--", title, body])
   }
 
   function requestSuspend(source) {
@@ -120,9 +154,9 @@ Item {
       return
     }
     if (root.phase !== "idle") {
-      // A repeat for the same source is redundant; a request for the other
-      // source (power changed mid-attempt) runs once this attempt ends.
-      if (source !== root.attemptSource)
+      // A repeat for the same source and idle period is redundant; a request
+      // for the other source or a new idle period runs once this attempt ends.
+      if (source !== root.attemptSource || root.idleEpoch !== root.attemptEpoch)
         root.pendingSource = source
       logEvent("suspend-skipped", "request already running")
       return
@@ -131,6 +165,7 @@ Item {
       return finishAttempt("suspend-deferred", "media playing")
     root.deferredReason = ""
     root.attemptSource = source
+    root.attemptEpoch = root.idleEpoch
     // Ask logind again on every attempt: swap and hibernation can change
     // between attempts, and "auto" follows them.
     root.phase = "probing"
@@ -138,8 +173,9 @@ Item {
   }
 
   function afterActionProbe() {
-    var source = root.attemptSource
-    if (!stillIdle(source))
+    if (root.unloading)
+      return
+    if (!stillIdle(root.attemptSource, root.attemptEpoch))
       return finishAttempt("suspend-skipped", "activity during checks")
     if (!root.effectiveAction) {
       root.processError = "No sleep action is available on this system"
@@ -168,15 +204,27 @@ Item {
   // never report running, so exitSeen can't be reset from runningChanged.
   function checkInhibitors() {
     inhibitorProbe.exitSeen = false
+    inhibitorProbe.startedAt = Date.now()
     inhibitorProbe.running = true
   }
 
-  function afterInhibitorCheck(exitCode, text, errorText) {
-    var source = root.attemptSource
-    var check = Policy.readBlockInhibited(exitCode, text, errorText)
+  // `cut`: busctl's reply ran past outputLimit, so it is no answer even
+  // when its start parses.
+  function afterInhibitorCheck(exitCode, timedOut, text, errorText, cut) {
+    if (root.unloading)
+      return
+    var check = timedOut ? {
+      ok: false,
+      value: "",
+      error: "no answer within " + root.inhibitorTimeoutSec + " seconds"
+    } : exitCode === 0 && cut ? {
+      ok: false,
+      value: "",
+      error: "busctl printed more than " + root.outputLimit + " characters"
+    } : Policy.readBlockInhibited(exitCode, text, errorText)
     root.blockInhibited = check.value
     root.inhibitorError = check.ok ? "" : "Couldn't check logind inhibitors: " + check.error
-    if (!stillIdle(source))
+    if (!stillIdle(root.attemptSource, root.attemptEpoch))
       return finishAttempt("suspend-skipped", "activity during checks")
     if (deferForMedia())
       return finishAttempt("suspend-deferred", "media playing")
@@ -209,11 +257,12 @@ Item {
   }
 
   function afterLock(result) {
+    if (root.unloading)
+      return
+    if (!stillIdle(root.attemptSource, root.attemptEpoch))
+      return finishAttempt("suspend-skipped", "activity while locking")
     root.lastLockResult = result
-    var source = root.attemptSource
     if (result === "secure") {
-      if (!stillIdle(source))
-        return finishAttempt("suspend-skipped", "activity while locking")
       if (deferForMedia())
         return finishAttempt("suspend-deferred", "media playing")
       root.phase = "rechecking"
@@ -231,10 +280,16 @@ Item {
 
   function runSuspend() {
     // Last synchronous check before the sleep command.
-    if (!stillIdle(root.attemptSource))
+    if (!stillIdle(root.attemptSource, root.attemptEpoch))
       return finishAttempt("suspend-skipped", "activity before sleep")
     if (deferForMedia())
       return finishAttempt("suspend-deferred", "media playing")
+    // Keep the idle countdown armed during a read, but wait for any queued
+    // successor before committing sleep with the last known value.
+    if (stayAwakeProbe.running || root.stateRefreshPending) {
+      root.phase = "waiting-stay-awake"
+      return
+    }
     root.phase = "suspending"
     root.processError = ""
     // No polkit prompt: logind can answer "challenge" (a sleep inhibitor
@@ -255,7 +310,7 @@ Item {
   // (runningChanged after exited, the exit of a request the watchdog
   // stopped) find nothing pending.
   function settleSuspend(attempt, exitCode, errorText) {
-    if (!root.suspendPending || attempt !== root.suspendAttempts)
+    if (root.unloading || !root.suspendPending || attempt !== root.suspendAttempts)
       return
     root.suspendPending = false
     suspendWatchdog.stop()
@@ -263,11 +318,21 @@ Item {
   }
 
   function afterSuspend(exitCode, errorText) {
+    if (root.unloading)
+      return
+    if (!stillIdle(root.attemptSource, root.attemptEpoch)) {
+      if (exitCode === 0) {
+        root.failureStreak = 0
+        return finishAttempt("resume", "suspend request completed")
+      }
+      return finishAttempt("suspend-skipped", "activity during sleep")
+    }
     if (exitCode !== 0) {
       root.failureStreak += 1
-      root.processError = String(errorText || "systemctl " + root.effectiveAction + " failed").trim()
+      root.processError = Policy.errorLine(errorText) || "systemctl " + root.effectiveAction + " failed"
+      const summary = root.processError.replace(/[.\s]+$/, "") || "systemctl " + root.effectiveAction + " failed"
       finishAttempt("suspend-error", root.processError)
-      notifyOnce("suspend-failed", FoamyI18n.t("Automatic sleep failed"), FoamyI18n.t("%1. It tries again while the computer stays idle.", root.processError.replace(/[.\s]+$/, "")))
+      notifyOnce("suspend-failed", FoamyI18n.t("Automatic sleep failed"), FoamyI18n.t("%1. It tries again while the computer stays idle.", Policy.escapeMarkup(summary)))
       // The action may have stopped being available (swap removed, …).
       probeActions()
     } else {
@@ -291,6 +356,8 @@ Item {
   // Start an attempt for the current power source if it is idle and nothing
   // is running; requestSuspend re-checks everything else.
   function resumeIfIdle() {
+    if (root.unloading)
+      return
     var source = currentSource()
     if (root.phase === "idle" && monitorFor(source).isIdle)
       requestSuspend(source)
@@ -304,6 +371,7 @@ Item {
   function activityResumed() {
     if (batteryMonitor.isIdle || acMonitor.isIdle)
       return
+    root.idleEpoch += 1
     retryTimer.stop()
     root.failureStreak = 0
     root.deferredReason = ""
@@ -311,7 +379,7 @@ Item {
   }
 
   function probeActions() {
-    if (actionProbe.running)
+    if (root.unloading || actionProbe.running)
       return
     // Reset before the start: a start that fails never reports running.
     actionProbe.exitSeen = false
@@ -320,6 +388,8 @@ Item {
 
   // The probe's one way to end: its exit, or a start that failed.
   function afterActionProbeRun(text) {
+    if (root.unloading)
+      return
     root.applyActionProbe(text)
     if (root.phase === "probing")
       root.afterActionProbe()
@@ -330,16 +400,19 @@ Item {
     logEvent("actions", JSON.stringify(root.actionSupport))
   }
 
-  onActionChoiceChanged: {
-    if (!actionChoice.fallback || !sleepActive || fallbackNotified === policy.suspendAction)
+  function maybeNotifyActionFallback() {
+    if (root.unloading || !root.actionChoice.fallback || !root.sleepActive || root.fallbackNotified === root.policy.suspendAction)
       return
-    fallbackNotified = policy.suspendAction
-    logEvent("action-fallback", policy.suspendAction + " unavailable, using suspend")
-    Quickshell.execDetached(["notify-send", "-a", "Foamy Idle Suspend", "-u", "normal", "-h", "string:omarchy-glyph:\u{f04b2}", FoamyI18n.t("%1 isn't available", policy.suspendAction), FoamyI18n.t("Automatic sleep uses suspend instead. Set up hibernation, or set suspendAction to auto.")])
+    root.fallbackNotified = root.policy.suspendAction
+    root.logEvent("action-fallback", root.policy.suspendAction + " unavailable, using suspend")
+    Quickshell.execDetached(["notify-send", "-a", "Foamy Idle Suspend", "-u", "normal", "-h", "string:omarchy-glyph:\u{f04b2}", "--", FoamyI18n.t("%1 isn't available", root.policy.suspendAction), FoamyI18n.t("Automatic sleep uses suspend instead. Set up hibernation, or set suspendAction to auto.")])
   }
 
+  onActionChoiceChanged: maybeNotifyActionFallback()
+  onSleepActiveChanged: maybeNotifyActionFallback()
+
   onMediaPlayingChanged: {
-    if (mediaPlaying || deferredReason !== "media-playing" || phase !== "idle")
+    if (root.unloading || mediaPlaying || deferredReason !== "media-playing" || phase !== "idle")
       return
     deferredReason = ""
     var source = currentSource()
@@ -359,9 +432,9 @@ Item {
       return
     root.lastStayAwake = stayAwake
     // Only where this plugin would put the computer to sleep.
-    if (!root.sleepActive)
+    if (!root.sleepActive || root.unloading)
       return
-    Quickshell.execDetached(["notify-send", "-a", "omarchy-action", "-u", "low", "-h", "boolean:transient:true", "-h", "string:omarchy-glyph:" + (stayAwake ? "\u{f0176}" : "\u{f0faa}"), stayAwake ? FoamyI18n.t("Stay awake enabled") : FoamyI18n.t("Stay awake disabled"), stayAwake ? FoamyI18n.t("Automatic sleep is paused") : FoamyI18n.t("Automatic sleep is back on")])
+    Quickshell.execDetached(["notify-send", "-a", "omarchy-action", "-u", "low", "-h", "boolean:transient:true", "-h", "string:omarchy-glyph:" + (stayAwake ? "\u{f0176}" : "\u{f0faa}"), "--", stayAwake ? FoamyI18n.t("Stay awake enabled") : FoamyI18n.t("Stay awake disabled"), stayAwake ? FoamyI18n.t("Automatic sleep is paused") : FoamyI18n.t("Automatic sleep is back on")])
   }
 
   function statusJson() {
@@ -426,6 +499,8 @@ Item {
     id: retryTimer
     repeat: false
     onTriggered: {
+      if (root.unloading)
+        return
       var source = root.currentSource()
       if (root.monitorFor(source).isIdle)
         root.requestSuspend(source)
@@ -438,6 +513,10 @@ Item {
     if (Policy.sameConfiguration(root.configuration, next))
       return
     var actionChanged = next.settings.suspendAction !== root.policy.suspendAction
+    // Before the new configuration applies: applying it can show the new
+    // setting's fallback notice at once.
+    if (actionChanged)
+      root.fallbackNotified = ""
     root.configuration = next
     root.unavailableNotified = false
     root.logEvent(next.valid ? "config-ready" : "config-error", next.error)
@@ -478,6 +557,8 @@ Item {
     interval: root.configRereadMs
     repeat: false
     onTriggered: {
+      if (root.unloading)
+        return
       root.configReread = true
       configFile.reload()
     }
@@ -493,8 +574,11 @@ Item {
     printErrors: false
     // The last configuration stays in force while the file is re-read.
     onFileChanged: reload()
-    onLoaded: root.configLoaded(text())
+    onLoaded: if (!root.unloading)
+      root.configLoaded(text())
     onLoadFailed: {
+      if (root.unloading)
+        return
       configRereadTimer.stop()
       root.configReread = false
       root.applyConfiguration({
@@ -508,14 +592,20 @@ Item {
 
   // Use Omarchy's persisted state rather than a restricted cross-plugin API.
   function refreshStayAwakeState() {
+    if (root.unloading)
+      return
     if (stayAwakeProbe.running) {
       root.stateRefreshPending = true
       return
     }
     root.stateRefreshPending = false
-    // Do not act on stale Stay awake state while a refresh is in flight.
-    root.stayAwakeStateKnown = false
+    // Keep the last known Stay awake state in force while re-probing, just as
+    // configFile keeps the last configuration: resetting stayAwakeStateKnown
+    // on unrelated indicator writes would briefly disarm and restart the
+    // compositor idle countdown. At startup it begins false, and any failed
+    // read clears it in stayAwakeFailed.
     stayAwakeProbe.exitSeen = false
+    stayAwakeProbe.startedAt = Date.now()
     stayAwakeProbe.running = true
   }
 
@@ -526,26 +616,72 @@ Item {
     root.logEvent("idle-state-error", root.stayAwakeError)
   }
 
+  function afterStayAwakeRead() {
+    stayAwakeWatcher.reload()
+    if (root.stateRefreshPending) {
+      root.refreshStayAwakeState()
+    } else if (root.phase === "waiting-stay-awake") {
+      if (!stillIdle(root.attemptSource, root.attemptEpoch))
+        return finishAttempt("suspend-skipped", "idle policy changed during Stay awake check")
+      // The wait can outlast a lock or inhibitor change. Repeat the checks.
+      root.phase = "probing"
+      probeActions()
+    }
+  }
+
+  FileView {
+    id: stayAwakeParentWatcher
+    path: root.stayAwakeParentDir
+    watchChanges: true
+    printErrors: false
+    onFileChanged: {
+      stayAwakeWatcher.reload()
+      root.refreshStayAwakeState()
+    }
+  }
+
   FileView {
     id: stayAwakeWatcher
     path: root.stayAwakeStateDir
     watchChanges: true
     printErrors: false
     onFileChanged: root.refreshStayAwakeState()
+    // Ensure the indicators directory exists so QFileSystemWatcher can watch
+    // it before the first Stay awake toggle creates indicators/stay-awake.
+    onLoadFailed: function (error) {
+      if (!root.unloading && error === FileViewError.FileNotFound && !stayAwakeDirEnsure.running)
+        stayAwakeDirEnsure.running = true
+    }
+  }
+
+  Process {
+    id: stayAwakeDirEnsure
+    command: ["mkdir", "-p", "--", root.stayAwakeStateDir]
+    onExited: function (exitCode) {
+      if (root.unloading || exitCode !== 0)
+        return
+      stayAwakeParentWatcher.reload()
+      stayAwakeWatcher.reload()
+      root.refreshStayAwakeState()
+    }
   }
 
   Process {
     id: stayAwakeProbe
     property bool exitSeen: false
+    property double startedAt: 0
     command: ["timeout", "--kill-after=1s", root.stayAwakeTimeoutSec + "s", "omarchy", "toggle", "idle", "status"]
-    stdout: StdioCollector {
+    stdout: FoamyBoundedCollector {
       id: awakeOutput
-      waitForEnd: true
+      limit: root.outputLimit
     }
-    onExited: function (exitCode) {
+    onStarted: awakeOutput.clear()
+    onExited: function (exitCode, exitStatus) {
+      if (root.unloading)
+        return
       stayAwakeProbe.exitSeen = true
-      // timeout's own codes: 124/137 the deadline, 126/127 omarchy couldn't run.
-      if (exitCode === 124 || exitCode === 137) {
+      // 126/127 are timeout's own codes: omarchy couldn't run.
+      if (Policy.stoppedAtDeadline(exitCode, exitStatus !== 0, Date.now() - stayAwakeProbe.startedAt, root.stayAwakeTimeoutSec * 1000)) {
         root.stayAwakeFailed("omarchy toggle idle status didn't finish within " + root.stayAwakeTimeoutSec + " seconds")
       } else if (exitCode === 126 || exitCode === 127) {
         root.stayAwakeFailed("omarchy toggle idle status couldn't start")
@@ -553,6 +689,8 @@ Item {
         try {
           if (exitCode !== 0)
             throw new Error("idle status exited " + exitCode)
+          if (awakeOutput.truncated)
+            throw new Error("idle status printed more than " + root.outputLimit + " characters")
           const state = JSON.parse(awakeOutput.text)
           if (typeof state.enabled !== "boolean")
             throw new Error("idle status missing enabled")
@@ -563,31 +701,53 @@ Item {
           root.stayAwakeFailed(String(error))
         }
       }
-      stayAwakeWatcher.reload()
-      // A change while the read was running needs another read of current state.
-      if (root.stateRefreshPending)
-        root.refreshStayAwakeState()
+      root.afterStayAwakeRead()
     }
     // Not running without an exit: `timeout` couldn't start (no exited()).
     onRunningChanged: {
-      if (running || exitSeen)
+      if (root.unloading || running || exitSeen)
         return
       exitSeen = true
       root.stayAwakeFailed("omarchy toggle idle status couldn't start")
-      stayAwakeWatcher.reload()
-      if (root.stateRefreshPending)
-        root.refreshStayAwakeState()
+      root.afterStayAwakeRead()
     }
   }
 
-  function chassisRead(exitCode, text, errorText) {
-    root.chassis = String(text || "").trim() || "unknown"
+  // Reset before the start: a start that fails never reports running.
+  function checkChassis() {
+    if (root.unloading)
+      return
+    chassisProbe.exitSeen = false
+    chassisProbe.startedAt = Date.now()
+    chassisProbe.running = true
+  }
+
+  // `cut`: the reply ran past outputLimit, so it is no answer and never
+  // read as the chassis.
+  function chassisRead(exitCode, timedOut, text, errorText, cut) {
+    if (root.unloading)
+      return
+    root.chassis = cut ? "unknown" : String(text || "").trim() || "unknown"
     root.isLaptop = exitCode === 0 && root.chassis === "laptop"
     root.chassisLoaded = true
-    if (exitCode !== 0) {
-      root.processError = String(errorText || "hostnamectl chassis failed").trim()
-      root.logEvent("chassis-error", root.processError)
+    if (exitCode !== 0 || cut) {
+      // 126/127 are timeout's own codes: hostnamectl couldn't run.
+      if (timedOut)
+        root.chassisCheckError = "hostnamectl chassis didn't finish within " + root.chassisTimeoutSec + " seconds"
+      else if (exitCode === 126 || exitCode === 127)
+        root.chassisCheckError = "hostnamectl chassis couldn't start"
+      else if (exitCode !== 0)
+        root.chassisCheckError = Policy.errorLine(errorText) || "hostnamectl chassis failed"
+      else
+        root.chassisCheckError = "hostnamectl chassis printed more than " + root.outputLimit + " characters"
+      root.logEvent("chassis-error", root.chassisCheckError)
+      if (root.chassisRetries < root.chassisRetryDelaysMs.length) {
+        root.chassisRetryTimer.interval = root.chassisRetryDelaysMs[root.chassisRetries]
+        root.chassisRetries += 1
+        root.chassisRetryTimer.restart()
+      }
     } else {
+      root.chassisCheckError = ""
       root.logEvent("chassis-ready", root.chassis)
     }
   }
@@ -595,27 +755,42 @@ Item {
   Process {
     id: chassisProbe
     property bool exitSeen: false
-    command: ["hostnamectl", "chassis"]
-    stdout: StdioCollector {
+    property double startedAt: 0
+    command: ["timeout", "--kill-after=1s", root.chassisTimeoutSec + "s", "hostnamectl", "chassis"]
+    stdout: FoamyBoundedCollector {
       id: chassisOutput
-      waitForEnd: true
+      limit: root.outputLimit
     }
-    stderr: StdioCollector {
+    stderr: FoamyBoundedCollector {
       id: chassisError
-      waitForEnd: true
+      limit: root.outputLimit
+    }
+    onStarted: {
+      chassisOutput.clear()
+      chassisError.clear()
     }
     onExited: function (exitCode, exitStatus) {
+      if (root.unloading)
+        return
       chassisProbe.exitSeen = true
-      root.chassisRead(exitCode, chassisOutput.text, chassisError.text)
+      root.chassisRead(exitCode, Policy.stoppedAtDeadline(exitCode, exitStatus !== 0, Date.now() - chassisProbe.startedAt, root.chassisTimeoutSec * 1000), chassisOutput.text, chassisError.text, chassisOutput.truncated)
     }
-    // Not running without an exit: hostnamectl couldn't start. Not a laptop
+    // Not running without an exit: `timeout` couldn't start. Not a laptop
     // as far as we know, like a failed hostnamectl.
     onRunningChanged: {
-      if (running || exitSeen)
+      if (root.unloading || running || exitSeen)
         return
       exitSeen = true
-      root.chassisRead(-1, "", "hostnamectl chassis couldn't start")
+      root.chassisRead(-1, false, "", "hostnamectl chassis couldn't start")
     }
+  }
+
+  // A property, so the runtime test can see when the next check is due and
+  // run it at once instead of waiting minutes.
+  property Timer chassisRetryTimer: Timer {
+    repeat: false
+    onTriggered: if (!root.unloading)
+      root.checkChassis()
   }
 
   // Which sleep actions logind can run. Hibernation needs setup that stock
@@ -624,20 +799,27 @@ Item {
     id: actionProbe
     property bool exitSeen: false
     command: ["timeout", "--kill-after=1s", "5s", "bash", "-c", 'for m in CanSuspend CanHibernate CanHybridSleep CanSuspendThenHibernate; do printf "%s " "$m"; busctl --system --json=short call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "$m" 2>/dev/null || echo "{}"; done']
-    stdout: StdioCollector {
+    stdout: FoamyBoundedCollector {
       id: actionOutput
-      waitForEnd: true
+      limit: root.outputLimit
     }
+    onStarted: actionOutput.clear()
     onExited: {
+      if (root.unloading)
+        return
       actionProbe.exitSeen = true
-      root.afterActionProbeRun(actionOutput.text)
+      // A reply cut at outputLimit is no answer for any action, like a
+      // probe that couldn't start.
+      if (actionOutput.truncated)
+        root.logEvent("actions-error", "the action probe printed more than " + root.outputLimit + " characters")
+      root.afterActionProbeRun(actionOutput.truncated ? "" : actionOutput.text)
     }
     // Not running without an exit: the probe couldn't start (no exited()).
     // No answer for any action, like a failed busctl call inside the probe:
     // the attempt goes on and systemctl decides, instead of waiting at
     // "probing" for good.
     onRunningChanged: {
-      if (running || exitSeen)
+      if (root.unloading || running || exitSeen)
         return
       exitSeen = true
       root.logEvent("actions-error", "the action probe couldn't start")
@@ -650,25 +832,32 @@ Item {
   Process {
     id: inhibitorProbe
     property bool exitSeen: false
-    command: ["timeout", "--kill-after=1s", "3s", "busctl", "--system", "--json=short", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "BlockInhibited"]
-    stdout: StdioCollector {
+    property double startedAt: 0
+    command: ["timeout", "--kill-after=1s", root.inhibitorTimeoutSec + "s", "busctl", "--system", "--json=short", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "BlockInhibited"]
+    stdout: FoamyBoundedCollector {
       id: inhibitorOutput
-      waitForEnd: true
+      limit: root.outputLimit
     }
-    stderr: StdioCollector {
+    stderr: FoamyBoundedCollector {
       id: inhibitorErrorOutput
-      waitForEnd: true
+      limit: root.outputLimit
+    }
+    onStarted: {
+      inhibitorOutput.clear()
+      inhibitorErrorOutput.clear()
     }
     // Not running without an exit: the check couldn't start (no exited()).
     onRunningChanged: {
-      if (running || exitSeen)
+      if (root.unloading || running || exitSeen)
         return
       exitSeen = true
-      root.afterInhibitorCheck(-1, "", "busctl couldn't start")
+      root.afterInhibitorCheck(-1, false, "", "busctl couldn't start")
     }
-    onExited: function (exitCode) {
+    onExited: function (exitCode, exitStatus) {
+      if (root.unloading)
+        return
       inhibitorProbe.exitSeen = true
-      root.afterInhibitorCheck(exitCode, inhibitorOutput.text, inhibitorErrorOutput.text)
+      root.afterInhibitorCheck(exitCode, Policy.stoppedAtDeadline(exitCode, exitStatus !== 0, Date.now() - inhibitorProbe.startedAt, root.inhibitorTimeoutSec * 1000), inhibitorOutput.text, inhibitorErrorOutput.text, inhibitorOutput.truncated)
     }
   }
 
@@ -680,19 +869,23 @@ Item {
     id: lockProcess
     property bool exitSeen: false
     command: ["timeout", "--kill-after=1s", "12s", "bash", "-c", 'request() { case $(timeout --kill-after=0.2s 2s omarchy-shell lock lock 2>/dev/null) in missing-pam) echo missing-pam; exit 3;; esac; }; ' + 'request; ' + 'for _ in $(seq 1 40); do ' + 'state=$(timeout --kill-after=0.2s 1s omarchy-shell lock status 2>/dev/null | jq -r \'if .secure == true then "secure" elif .requested == true then "locking" else "idle" end\' 2>/dev/null); ' + 'case $state in secure) echo secure; exit 0;; locking) ;; *) request;; esac; ' + 'sleep 0.2; done; echo timeout; exit 4']
-    stdout: StdioCollector {
+    stdout: FoamyBoundedCollector {
       id: lockOutput
-      waitForEnd: true
+      limit: root.outputLimit
     }
+    onStarted: lockOutput.clear()
     onExited: function (exitCode) {
+      if (root.unloading)
+        return
       lockProcess.exitSeen = true
-      var result = String(lockOutput.text || "").trim().split("\n").pop()
+      // A reply cut at outputLimit has no last line to read: no secure lock.
+      var result = lockOutput.truncated ? "output-too-long" : String(lockOutput.text || "").trim().split("\n").pop()
       root.afterLock(exitCode === 0 && result === "secure" ? "secure" : (result || "timeout"))
     }
     // Not running without an exit: the lock couldn't start (no exited()).
     // That is no secure lock, so no sleep, instead of waiting at "locking".
     onRunningChanged: {
-      if (running || exitSeen)
+      if (root.unloading || running || exitSeen)
         return
       exitSeen = true
       root.afterLock("start-failed")
@@ -702,16 +895,19 @@ Item {
   Process {
     id: suspendProcess
     property int attempt: 0
-    stderr: StdioCollector {
+    stderr: FoamyBoundedCollector {
       id: suspendError
-      waitForEnd: true
+      limit: root.outputLimit
     }
+    onStarted: suspendError.clear()
     onExited: function (exitCode, exitStatus) {
+      if (root.unloading)
+        return
       root.settleSuspend(suspendProcess.attempt, exitCode, suspendError.text)
     }
     // After exited() this finds nothing pending. Without exited() before it
     // (systemctl missing or not executable) the request never started.
-    onRunningChanged: if (!running)
+    onRunningChanged: if (!root.unloading && !running)
       root.settleSuspend(suspendProcess.attempt, -1, "systemctl " + root.effectiveAction + " couldn't start")
   }
 
@@ -728,7 +924,7 @@ Item {
     interval: root.suspendWatchdogMs
     repeat: false
     onTriggered: {
-      if (!root.suspendPending)
+      if (root.unloading || !root.suspendPending)
         return
       var attempt = root.suspendAttempts
       // systemctl is the direct child: SIGKILL ends it (its exit is ignored).
@@ -745,13 +941,29 @@ Item {
 
   Component.onCompleted: {
     logEvent("service-ready")
-    chassisProbe.running = true
+    checkChassis()
     probeActions()
     refreshStayAwakeState()
   }
 
+  Component.onDestruction: {
+    root.unloading = true
+    retryTimer.stop()
+    configRereadTimer.stop()
+    chassisRetryTimer.stop()
+    suspendWatchdog.stop()
+    configFile.watchChanges = false
+    stayAwakeParentWatcher.watchChanges = false
+    stayAwakeWatcher.watchChanges = false
+    for (const proc of [stayAwakeDirEnsure, stayAwakeProbe, chassisProbe, actionProbe, inhibitorProbe, lockProcess, suspendProcess]) {
+      if (proc.running)
+        proc.running = false
+    }
+  }
+
   FoamyIpc {
     target: "foamy.idle-suspend"
+    enabled: !root.unloading
 
     function status(): string {
       return root.statusJson()

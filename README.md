@@ -42,7 +42,7 @@ containing only `"id": "foamy.idle-suspend"` has the same behavior.
 | --- | --- | --- |
 | `batteryTimeoutSec` | `900` | Idle seconds before sleeping while UPower reports battery power. |
 | `acTimeoutSec` | `null` | Idle seconds before sleeping while UPower reports AC power. |
-| `laptopsOnly` | `true` | Require `hostnamectl chassis` to report `laptop`. Set `false` to allow desktops and other chassis types. |
+| `laptopsOnly` | `true` | Require `hostnamectl chassis` to report `laptop`. It is asked when the shell starts; if it fails, can't start or gives no answer within 30 seconds, the computer counts as not a laptop and status shows why in `lastError`. After a failure it is asked again in 1 minute, after a second failure in 5 minutes and after a third in 15 minutes; after a fourth, only a shell restart asks again. An answer ends the retries and clears the error. Set `false` to allow desktops and other chassis types. |
 | `suspendAction` | `"auto"` | The systemd sleep action to run when the active timeout expires. `"auto"` picks one on each attempt (see below). |
 | `pauseForMedia` | `true` | Wait while any MPRIS player (music, video, podcast, browser tab) is playing. Paused players do not count. |
 | `lockBeforeSuspend` | `true` | Lock the screen and wait until the lock reports it is secure before sleeping. If it cannot lock, it does not sleep. |
@@ -101,7 +101,7 @@ This plugin does not configure swap, hibernation support, or systemd's
 hibernation delay. Before every sleep it asks logind which actions are available.
 An explicitly chosen action the machine cannot run (for example
 `suspend-then-hibernate` without `omarchy-hibernation-setup`) falls back to
-`suspend` with a notification, once. `"auto"` never notifies: it simply uses what
+`suspend` with a notification, once until `suspendAction` changes. `"auto"` never notifies: it simply uses what
 the machine supports. Status reports `effectiveAction` (the action the next sleep
 uses), `autoAction` (what `"auto"` resolved to, or `null` for an explicit
 action), `actionFallback` and `actionSupport`. Configurations that set
@@ -173,8 +173,9 @@ Status includes the effective policy and sleep action, configuration validity
 and `unknownKeys`,
 chassis, power source, Stay awake state, enabled monitors, whether media is
 playing, the current attempt (`phase`, `deferredReason`, `lastLockResult`,
-`failureStreak`, `retryScheduled`) and the latest error. On Omarchy 4.5 the
-call is answered over the shell socket. `enabled`
+`failureStreak`, `retryScheduled`) and the latest error. The service keeps at
+most 4096 characters of what each command prints, and a check whose reply is
+longer counts as failed. On Omarchy 4.5 the call is answered over the shell socket. `enabled`
 means a sleep monitor is currently enabled, so it is `false` on AC with the
 default settings, on a desktop with `laptopsOnly: true`, or while Stay awake
 is enabled. The `debug` method returns the same data.
@@ -206,7 +207,8 @@ The runtime test targets Omarchy 4.5 and loads the installed
 The runtime test uses a temporary home with mocked power, idle events, and
 system commands (bash stand-ins reached by absolute path). It tests real Quickshell configuration watching and process
 handling, including invalid settings, failed, hung and unstartable sleep
-requests, and status commands that can't start. It requires
+requests, status commands that can't start, and commands that print more than
+the service keeps. It requires
 local IPC socket access and never suspends the machine. Actual compositor idle
 delivery and physical suspend/resume need separate validation on a target machine.
 

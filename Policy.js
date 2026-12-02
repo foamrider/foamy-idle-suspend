@@ -136,15 +136,47 @@ function parseActionSupport(text) {
   return answers
 }
 
+// A command's error output as status (lastError) and notifications show it:
+// the first line, at most 200 characters, ending in "…" when cut. Control
+// and Unicode Bidi_Control characters are stripped first so external stderr
+// (such as a logind inhibitor's who/why) cannot spoof text direction or hide
+// behind invisible padding. Counted in code points, so a cut never splits a
+// character. Spread, not Array.from: Quickshell's engine gives UTF-16 units
+// for Array.from(string).
+function errorLine(text) {
+  var cleaned = String(text || "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+  var line = cleaned.trim().split(/[\r\n\u2028\u2029]/)[0].replace(/\t/g, " ").trim()
+  var chars = [...line]
+  return chars.length > 200 ? chars.slice(0, 199).join("") + "…" : line
+}
+
+// Escape Desktop Notifications body markup characters so untrusted error text
+// renders literally in notification daemons that parse Pango/HTML markup.
+function escapeMarkup(text) {
+  return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+// Whether a command run as `timeout --kill-after=1s <limit> <command>` was
+// stopped at its deadline. timeout exits 124 when the command ends on its
+// SIGTERM. A command that ignores SIGTERM gets --kill-after's SIGKILL, which
+// timeout sends to its whole process group, itself included: Quickshell
+// reports a crash by signal 9, never code 137. A SIGKILL from elsewhere (the
+// OOM killer), of timeout or of the command alone (timeout passes it on to
+// itself), ends the same way, so that crash counts as the deadline only once
+// the limit has passed.
+function stoppedAtDeadline(exitCode, crashed, elapsedMs, limitMs) {
+  return crashed ? exitCode === 9 && elapsedMs >= limitMs : exitCode === 124
+}
+
 // The inhibitor probe's result: logind's BlockInhibited property as busctl
 // --json=short prints it ({ ok: true, value: "idle:sleep" }, see
-// blockedByInhibitor), or { ok: false, error } when busctl failed, timed out
-// or printed something else. A failed check is no answer: it never reads as
-// "no inhibitor", which would let the computer sleep through one.
+// blockedByInhibitor), or { ok: false, error } when busctl failed or printed
+// something else; a check stopped at its deadline is the caller's (see
+// stoppedAtDeadline). A failed check is no answer: it never reads as "no
+// inhibitor", which would let the computer sleep through one.
 function readBlockInhibited(exitCode, text, errorText) {
-  if (exitCode === 124 || exitCode === 137) return { ok: false, value: "", error: "no answer within 3 seconds" }
   if (exitCode !== 0) {
-    var detail = String(errorText || "").trim().split("\n")[0].slice(0, 200)
+    var detail = errorLine(errorText)
     return { ok: false, value: "", error: detail || "busctl exited " + exitCode }
   }
   var reply = null
@@ -196,5 +228,6 @@ if (typeof module !== "undefined") module.exports = {
   sameConfiguration: sameConfiguration, parsesAsJson: parsesAsJson, mediaPlaying: mediaPlaying,
   blockedByInhibitor: blockedByInhibitor, chooseAction: chooseAction, retryDelayMs: retryDelayMs,
   sleptDuring: sleptDuring, parseActionSupport: parseActionSupport, readBlockInhibited: readBlockInhibited,
+  errorLine: errorLine, escapeMarkup: escapeMarkup,
   ACTIONS: ACTIONS, CHOICES: CHOICES, CAN_METHODS: CAN_METHODS
 }
