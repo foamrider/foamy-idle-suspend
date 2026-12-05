@@ -211,6 +211,47 @@ test('BlockInhibited is read from busctl output; a failed or unreadable check is
   assert.equal(Policy.readBlockInhibited(1, reply, 'x'.repeat(500)).error, 'x'.repeat(199) + '…');
 });
 
+test('the stock idle status gives app inhibitors on 4.6, none to hold on 4.5 or without the idle service, and a failure otherwise', () => {
+  // The installed Omarchy 4.6 idle service's status, shortened.
+  const status46 = (inhibitors) => JSON.stringify({ enabled: !inhibitors.length, stayAwake: false, appInhibitors: inhibitors, idle: false });
+  assert.deepEqual(Policy.readAppInhibitors(0, status46([])), { ok: true, state: 'none', inhibitors: [], error: '' });
+  assert.deepEqual(
+    Policy.readAppInhibitors(0, status46([{ app: 'Firefox', reason: 'video-playing' }, { app: 'Chromium', reason: '' }])),
+    { ok: true, state: 'inhibited', inhibitors: [{ app: 'Firefox', reason: 'video-playing' }, { app: 'Chromium', reason: '' }], error: '' });
+  // Names come from any app on the session bus: shown through errorLine.
+  const spoof = Policy.readAppInhibitors(0, status46([{ app: '\u202eevil\nsecond', reason: 'x'.repeat(4096) }]));
+  assert.deepEqual(spoof.inhibitors, [{ app: 'evil', reason: 'x'.repeat(199) + '…' }]);
+  // An entry this can't describe is still an inhibit.
+  for (const entry of [null, 7, 'Firefox', [], { app: 3 }])
+    assert.deepEqual(Policy.readAppInhibitors(0, status46([entry])),
+      { ok: true, state: 'inhibited', inhibitors: [{ app: '', reason: '' }], error: '' }, JSON.stringify(entry));
+  // Omarchy 4.5's idle status has no appInhibitors: nothing owns the D-Bus name there.
+  assert.deepEqual(Policy.readAppInhibitors(0, '{"enabled":true,"stayAwake":false,"idle":false,"screensaverWindows":0}'),
+    { ok: true, state: 'unsupported', inhibitors: [], error: '' });
+  // The stock idle service isn't loaded, and its D-Bus helper isn't running.
+  assert.deepEqual(Policy.readAppInhibitors(1, '', 'Target not found.\n'),
+    { ok: true, state: 'no-idle-service', inhibitors: [], error: '' });
+  // Anything else is no answer, never "none".
+  for (const [code, text, errorText, error] of [
+    [1, '', 'omarchy-shell is not responding\n', 'omarchy-shell is not responding'],
+    [1, '', 'Function not found.', 'Function not found.'],
+    [1, '', 'omarchy-shell is not ready', 'omarchy-shell is not ready'],
+    [1, status46([]), '', 'omarchy-shell exited 1'],
+    [-1, '', "omarchy-shell couldn't start", "omarchy-shell couldn't start"],
+    [0, '', '', "the idle status didn't parse"],
+    [0, 'Not ready to accept queries yet', '', "the idle status didn't parse"],
+    [0, '[]', '', "the idle status didn't parse"],
+    [0, 'null', '', "the idle status didn't parse"],
+    [0, '{}', '', 'the idle status has no inhibitor information'],
+    [0, '{"enabled":true,"idle":false}', '', 'the idle status has no inhibitor information'],
+    [1, '', 'Target not found.\nconnection lost', 'Target not found.'],
+    [0, '{"appInhibitors":null}', '', "the idle status's appInhibitors isn't a list"],
+    [0, '{"appInhibitors":{"app":"Firefox"}}', '', "the idle status's appInhibitors isn't a list"],
+  ])
+    assert.deepEqual(Policy.readAppInhibitors(code, text, errorText), { ok: false, state: '', inhibitors: [], error },
+      JSON.stringify([code, text, errorText]));
+});
+
 test('command error output is cut to its first line and 200 characters, marked when cut', () => {
   for (const [text, line] of [
     [undefined, ''],

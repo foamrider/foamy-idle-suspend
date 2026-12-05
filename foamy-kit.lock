@@ -1,8 +1,8 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.17.1
-source c4f7d2bc89b166e1979f15d77d1c8c6aed53bc7c
+version 0.18.1
+source fe14bffaf89d8850148e08c98bc686be34547ce0
 components FoamyBoundedCollector,FoamyI18n,FoamyIpc
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 23adc6c9c393c6f29eab5dcbabc13a27a38abdee1cf78c07efb69879dc28f6f7  .oxlintrc.json
@@ -17,7 +17,7 @@ a541e98f164e6c2e83b493341e50b128ba539dc4f32cf2253fb688731a513c3c  kit/FoamyI18nT
 4ca96fe007e5748a4510345e61d6ce86d38013d35714d466ea400d89aad8a49c  kit/i18n-texts.json
 90b1a10f5f5005c94031f36fef0ad3d8e705cf4e13372dd8362ef4579e0a93df  kit/node-loader.cjs
 777a26a614426a37298f7dd9f7bf1545cbd871a51216b4406b52c57e738cf188  kit/qmldir
-824921f5001a1e69101a6dd998f21bee83fe155c3d1ad82aa376aef6d6fbebb4  kit/tooling/validate.py
+e83cd76752660325da37173f5cc840ad523be2979ff803be2c191c0502ba84fc  kit/tooling/validate.py
 4d8c9ad0403a76291a2c89eff71dcdd370281814bbb9055e9c7bf88961b7d6ac  mise.toml
 30062b8bc91b2af48aa4124370f8b9552b2077ad032173dbf5690de4526c7c0d  ruff.toml
 4416fd57dc4cd00075a16b60166bf0d61662a18920573b2b0c5e67c64a1a86fe  tests/kit-check.sh
