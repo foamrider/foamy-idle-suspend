@@ -49,6 +49,7 @@ for old, new in [
     ("readonly property int suspendWatchdogMs: 60000", "readonly property int suspendWatchdogMs: 4000"),
     ("readonly property int stayAwakeTimeoutSec: 5", "readonly property int stayAwakeTimeoutSec: 2"),
     ("readonly property int chassisTimeoutSec: 30", "readonly property int chassisTimeoutSec: 2"),
+    ("readonly property int appInhibitorTimeoutSec: 5", "readonly property int appInhibitorTimeoutSec: 2"),
     ("readonly property int configRereadMs: 250", "readonly property int configRereadMs: 3000"),
 ]:
     assert old in service, old
@@ -70,6 +71,11 @@ for old, new, places in [
         1,
     ),
     (
+        '["timeout", "--kill-after=1s", root.appInhibitorTimeoutSec',
+        '["%s/app-timeout", "--kill-after=1s", root.appInhibitorTimeoutSec' % bin_dir,
+        1,
+    ),
+    (
         '["timeout", "--kill-after=1s", root.chassisTimeoutSec',
         '["%s/chassis-timeout", "--kill-after=1s", root.chassisTimeoutSec' % bin_dir,
         1,
@@ -86,6 +92,7 @@ for old, new, places in [
     ),
     ("busctl --system --json=short call", "%s/busctl --system --json=short call" % bin_dir, 1),
     ("omarchy-shell lock ", "%s/omarchy-shell lock " % bin_dir, 2),
+    ('"omarchy-shell", "idle", "status"]', '"%s/omarchy-shell", "idle", "status"]' % bin_dir, 1),
 ]:
     assert service.count(old) == places, (old, service.count(old))
     service = service.replace(old, new)
@@ -235,6 +242,32 @@ case $name in
       [[ -e $home/locked ]] && secure=true requested=true
       [[ -e $home/lock-requested ]] && requested=true
       printf '{"secure": %s, "requested": %s}\n' "$secure" "$requested"
+    elif [[ $1 == idle && $2 == status ]]; then
+      # The stock idle service's status. Each read is counted in app-checks,
+      # not in calls: the tests count lock requests there.
+      echo x >> "$home/app-checks"
+      if [[ -e $home/idle-hang ]]; then
+        # Ignores SIGTERM: only timeout's --kill-after stops it.
+        trap '' TERM
+        exec sleep 30
+      fi
+      # The file's text is what omarchy-shell says on stderr, as for
+      # "Target not found." (no idle service) or "omarchy-shell is not responding".
+      if [[ -e $home/idle-fail ]]; then
+        printf '%s\n' "$(< "$home/idle-fail")" >&2
+        exit 1
+      fi
+      if [[ -e $home/idle-garbage ]]; then echo garbage
+      elif [[ -e $home/idle-status-45 ]]; then
+        # Omarchy 4.5's: no appInhibitors.
+        echo '{"enabled":true,"stayAwake":false,"stayAwakeStateLoaded":true,"idle":true,"inIdleCycle":true,"screensaverWindows":0}'
+      else
+        # Omarchy 4.6's: app-inhibitors holds the list.
+        printf '{"enabled":true,"stayAwake":false,"stayAwakeStateLoaded":true,"appInhibitors":%s,"idle":true,"inIdleCycle":true}\n' \
+          "$(read_or app-inhibitors '[]')"
+      fi
+      # Past the 65536 characters the service keeps of this reply.
+      if [[ -e $home/idle-flood ]]; then printf '%70000s\n' ''; fi
     else
       json "$@"
       reply=$(read_or lock-reply ok)
@@ -273,10 +306,10 @@ for name in ["hostnamectl", "omarchy", "systemctl", "notify-send", "busctl", "om
     file = bin_dir / name
     file.write_text(command)
     file.chmod(0o755)
-inhibit_timeout, probe_timeout, lock_timeout, chassis_timeout = (
-    bin_dir / n for n in ("inhibit-timeout", "probe-timeout", "lock-timeout", "chassis-timeout")
+inhibit_timeout, probe_timeout, lock_timeout, chassis_timeout, app_timeout = (
+    bin_dir / n for n in ("inhibit-timeout", "probe-timeout", "lock-timeout", "chassis-timeout", "app-timeout")
 )
-for wrapper in (inhibit_timeout, probe_timeout, lock_timeout, chassis_timeout):
+for wrapper in (inhibit_timeout, probe_timeout, lock_timeout, chassis_timeout, app_timeout):
     # flood-<wrapper name> in $HOME: after the command's own output, 8192
     # blank characters, twice what the service keeps. Every reader skips
     # blank space, so read whole, the command's usual answer would count.
@@ -697,6 +730,138 @@ try:
     (base / "inhibitor-garbage").unlink()
     wait_for(lambda s: len(sleep_calls()) >= count + 1)
     active()
+    # Apps holding org.freedesktop.ScreenSaver, as Omarchy 4.6's idle service
+    # lists them, defer sleep before the lock: no lock request and no sleep,
+    # but checks again while idle, and sleep once the app lets go.
+    app_inhibitors = base / "app-inhibitors"
+    app_checks = base / "app-checks"
+
+    def app_check_count():
+        return len(app_checks.read_text()) if app_checks.exists() else 0
+
+    firefox = [{"app": "Firefox", "reason": "video-playing"}]
+    app_inhibitors.write_text(json.dumps(firefox))
+    count, locks, checks = len(sleep_calls()), len(recorded("omarchy-shell")), app_check_count()
+    ipc("test", "state", True, True, False)
+    value = wait_for(
+        lambda s: s["deferredReason"] == "app-inhibited" and s["retryScheduled"],
+        message="sleep didn't wait for an app holding a ScreenSaver inhibit",
+    )
+    assert value["appInhibitorState"] == "inhibited" and value["appInhibitors"] == firefox, value
+    # The retry asked again while the app still held it.
+    wait_for(lambda s: app_check_count() >= checks + 2 and s["deferredReason"] == "app-inhibited")
+    assert len(sleep_calls()) == count, "slept although an app held a ScreenSaver inhibit"
+    assert len(recorded("omarchy-shell")) == locks, "locked although an app held a ScreenSaver inhibit"
+    app_inhibitors.write_text("[]")
+    wait_for(lambda s: len(sleep_calls()) >= count + 1)
+    value = wait_for(lambda s: s["phase"] == "idle")
+    assert value["appInhibitorState"] == "none" and value["appInhibitors"] == [] and value["lastError"] == "", value
+    active()
+    # An app that takes one while the lock comes up still keeps the computer
+    # awake: the check after the lock sees it.
+    count = len(sleep_calls())
+    hold.touch()
+    ipc("test", "state", True, True, False)
+    wait_for(lambda s: s["phase"] == "locking")
+    app_inhibitors.write_text(json.dumps([{"app": "Chromium", "reason": "WebRTC has active PeerConnections"}]))
+    hold.unlink()
+    value = wait_for(lambda s: s["deferredReason"] == "app-inhibited" and s["phase"] == "idle")
+    assert value["lastLockResult"] == "secure" and value["appInhibitors"][0]["app"] == "Chromium", value
+    time.sleep(0.3)
+    assert len(sleep_calls()) == count, "slept although an app took a ScreenSaver inhibit during locking"
+    app_inhibitors.write_text("[]")
+    wait_for(lambda s: len(sleep_calls()) >= count + 1)
+    active()
+    # A check that fails, hangs past its deadline (ignoring SIGTERM), can't
+    # start, prints more than the service keeps or prints something else is no
+    # answer: sleep waits, says why, and goes ahead once a check answers.
+    idle_fail = base / "idle-fail"
+    for make, undo, error in [
+        (
+            lambda: idle_fail.write_text("omarchy-shell is not responding"),
+            idle_fail.unlink,
+            "omarchy-shell is not responding",
+        ),
+        (lambda: (base / "idle-hang").touch(), (base / "idle-hang").unlink, "no answer within 2 seconds"),
+        (lambda: app_timeout.chmod(0o644), lambda: app_timeout.chmod(0o755), "omarchy-shell couldn't start"),
+        (
+            lambda: (base / "idle-flood").touch(),
+            (base / "idle-flood").unlink,
+            "the idle status printed more than 65536 characters",
+        ),
+        (lambda: (base / "idle-garbage").touch(), (base / "idle-garbage").unlink, "the idle status didn't parse"),
+    ]:
+        make()
+        count, locks = len(sleep_calls()), len(recorded("omarchy-shell"))
+        ipc("test", "state", True, True, False)
+        value = wait_for(
+            lambda s: s["deferredReason"] == "app-inhibitor-check-failed" and s["retryScheduled"],
+            message="sleep didn't wait after a failed app inhibitor check (" + error + ")",
+        )
+        assert value["lastError"] == "Couldn't check app inhibitors: " + error, value
+        assert value["appInhibitorState"] == "failed", value
+        assert len(sleep_calls()) == count and len(recorded("omarchy-shell")) == locks, (
+            "locked or slept although the app inhibitor check failed: " + error
+        )
+        undo()
+        wait_for(lambda _s, count=count: len(sleep_calls()) >= count + 1)
+        value = wait_for(lambda s: s["phase"] == "idle")
+        assert value["lastError"] == "" and value["appInhibitorState"] == "none", value
+        active()
+    # The same after locking, right before sleep.
+    count = len(sleep_calls())
+    hold.touch()
+    ipc("test", "state", True, True, False)
+    wait_for(lambda s: s["phase"] == "locking")
+    idle_fail.write_text("omarchy-shell is not responding")
+    hold.unlink()
+    value = wait_for(lambda s: s["deferredReason"] == "app-inhibitor-check-failed" and s["phase"] == "idle")
+    assert value["lastLockResult"] == "secure", value
+    time.sleep(0.3)
+    assert len(sleep_calls()) == count, "slept although the app inhibitor check after locking failed"
+    idle_fail.unlink()
+    wait_for(lambda s: len(sleep_calls()) >= count + 1)
+    active()
+    # Omarchy 4.5's idle status lists no app inhibitors (nothing owns the
+    # D-Bus name there), and without the stock idle service nothing owns it
+    # either: sleep goes ahead, after the lock, and status says which.
+    for make, undo, state in [
+        (lambda: (base / "idle-status-45").touch(), (base / "idle-status-45").unlink, "unsupported"),
+        (lambda: idle_fail.write_text("Target not found."), idle_fail.unlink, "no-idle-service"),
+    ]:
+        make()
+        count, locks = len(sleep_calls()), len(recorded("omarchy-shell"))
+        ipc("test", "state", True, True, False)
+        wait_for(
+            lambda _s, count=count: len(sleep_calls()) >= count + 1,
+            message="sleep didn't go ahead with app inhibitor state " + state,
+        )
+        value = wait_for(lambda s: s["phase"] == "idle")
+        assert value["appInhibitorState"] == state and value["lastError"] == "", value
+        assert len(recorded("omarchy-shell")) >= locks + 1, "slept without locking first"
+        undo()
+        active()
+    # lockBeforeSuspend false: one check, right before sleep, and no lock.
+    write_config(lockBeforeSuspend=False)
+    wait_for(lambda s: s["policy"]["lockBeforeSuspend"] is False)
+    app_inhibitors.write_text(json.dumps(firefox))
+    count, locks = len(sleep_calls()), len(recorded("omarchy-shell"))
+    ipc("test", "state", True, True, False)
+    wait_for(
+        lambda s: s["deferredReason"] == "app-inhibited" and s["retryScheduled"],
+        message="sleep didn't wait for an app holding a ScreenSaver inhibit (lockBeforeSuspend false)",
+    )
+    time.sleep(0.3)
+    assert len(sleep_calls()) == count, "slept although an app held a ScreenSaver inhibit (no lock)"
+    app_inhibitors.write_text("[]")
+    wait_for(lambda s: len(sleep_calls()) >= count + 1)
+    assert len(recorded("omarchy-shell")) == locks, "lockBeforeSuspend false must not lock"
+    active()
+    write_config()
+    wait_for(lambda s: s["policy"]["lockBeforeSuspend"] is True)
+    print(
+        "PASS: apps holding a ScreenSaver inhibit (Omarchy 4.6) defer sleep before the lock and after it, with or without lockBeforeSuspend, and sleep follows once they let go; a failed, hung, unstartable, oversized or unreadable check defers and recovers; Omarchy 4.5 and a missing idle service sleep as before"
+    )
     # Power source changes while an attempt is locking: the new source's single
     # idle notification must still lead to sleep once the old attempt ends.
     write_config(acTimeoutSec=1)

@@ -13,7 +13,7 @@ music or video is playing.
 omarchy plugin add https://github.com/foamrider/foamy-idle-suspend.git --enable
 ```
 
-Requires Omarchy 4.5. This is a background
+Requires Omarchy 4.5 or 4.6. This is a background
 service with no bar widget.
 Disable any previous automatic sleep plugin so only one sleep service runs.
 
@@ -114,14 +114,20 @@ When the configured idle timeout expires, the plugin:
    that fails or gets no answer counts as no answer, not as "no inhibitor":
    the plugin waits, reports it in status (`deferredReason`
    `inhibitor-check-failed`, `lastError`) and checks again while the computer
-   stays idle (after a minute, or the failure backoff below);
+   stays idle (after a minute, or the failure backoff below). On Omarchy 4.6
+   it then asks the stock idle service (`omarchy-shell idle status`) for apps
+   holding an `org.freedesktop.ScreenSaver` inhibit, and waits the same way
+   while any does (`deferredReason` `app-inhibited`) or while that check fails
+   or gets no answer within 5 seconds (`app-inhibitor-check-failed`);
 2. locks the screen through the public lock interface (`omarchy-shell lock lock`,
    answered by the stock lock or a replacement such as Foamy Lock) and waits up
    to about ten seconds for `omarchy-shell lock status` to report `secure`
    (`lockBeforeSuspend`). This is in addition to Omarchy's own lock-before-sleep
    service, so the computer never sleeps unlocked if that service is not running;
-3. checks media and inhibitors again (they may have started while the screen was
-   locking) and then calls `systemctl` with the selected sleep action.
+3. checks media and both kinds of inhibitor again (they may have started while
+   the screen was locking) and then calls `systemctl` with the selected sleep
+   action. With `lockBeforeSuspend: false` the inhibitors are checked once,
+   right before that call.
 
 If the lock or the sleep request fails (including a `systemctl` that can't
 start, or one still running after a minute awake; time asleep doesn't count),
@@ -152,10 +158,13 @@ For local source edits or a manually linked installation, run
 `omarchy restart shell` after changing plugin code.
 
 Omarchy's **Stay awake** toggle, Wayland idle inhibitors (video players and
-browsers playing video), logind block inhibitors and MPRIS playback pause
-automatic sleep. Apps that only call `org.freedesktop.ScreenSaver.Inhibit` are not
-covered: Omarchy runs no service under that D-Bus name, so those calls reach
-nobody. When the plugin would put this computer to sleep, it also shows a
+browsers playing video), logind block inhibitors, MPRIS playback and, on
+Omarchy 4.6, apps that call `org.freedesktop.ScreenSaver.Inhibit` pause
+automatic sleep. Omarchy 4.6's idle service owns that D-Bus name and lists
+those apps in its status; status here shows its answer as `appInhibitorState`
+and `appInhibitors`. On Omarchy 4.5 nothing owns the name, so those calls
+reach nobody and the check reads `unsupported`; with the stock idle service
+not loaded it reads `no-idle-service`. In both cases sleep goes ahead. When the plugin would put this computer to sleep, it also shows a
 notification when Stay awake changes. While the Stay awake state can't be read
 (`omarchy toggle idle status` fails or takes longer than 5 seconds), automatic
 sleep stays off and status shows why in `lastError`.
@@ -173,9 +182,11 @@ Status includes the effective policy and sleep action, configuration validity
 and `unknownKeys`,
 chassis, power source, Stay awake state, enabled monitors, whether media is
 playing, the current attempt (`phase`, `deferredReason`, `lastLockResult`,
-`failureStreak`, `retryScheduled`) and the latest error. The service keeps at
-most 4096 characters of what each command prints, and a check whose reply is
-longer counts as failed. On Omarchy 4.5 the call is answered over the shell socket. `enabled`
+`failureStreak`, `retryScheduled`), the last inhibitor checks
+(`blockInhibited`, `appInhibitorState`, `appInhibitors`) and the latest error. The service keeps at
+most 4096 characters of what each command prints (65536 of the idle status,
+which lists app inhibitors), and a check whose reply is longer counts as
+failed. On Omarchy 4.5 the call is answered over the shell socket. `enabled`
 means a sleep monitor is currently enabled, so it is `false` on AC with the
 default settings, on a desktop with `laptopsOnly: true`, or while Stay awake
 is enabled. The `debug` method returns the same data.

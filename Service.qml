@@ -43,6 +43,15 @@ Item {
   property int chassisRetries: 0
   // Deadline for the logind inhibitor check; busctl normally answers at once.
   readonly property int inhibitorTimeoutSec: 3
+  // Deadline for the app inhibitor check (`omarchy-shell idle status`). It
+  // answers in milliseconds; omarchy-shell gives up on the shell's socket
+  // after 2 seconds and on its qs ipc fallback after 2 more.
+  readonly property int appInhibitorTimeoutSec: 5
+  // The most the app inhibitor check keeps of the idle status. Without apps
+  // it is about 600 characters; each app adds its name and reason, which the
+  // idle service caps only at 4096 characters each. A longer reply is no
+  // answer, so sleep waits as it does for a failed check.
+  readonly property int appInhibitorOutputLimit: 65536
   // The most each check keeps of a command's stdout or stderr, in UTF-16
   // units (FoamyBoundedCollector). Every reply is a line or a few short ones
   // (a chassis word, a small JSON object, four logind answers, one lock
@@ -68,19 +77,21 @@ Item {
   property string stayAwakeError: ""
   // The last logind inhibitor check that failed; cleared by the next good one.
   property string inhibitorError: ""
+  // The same for the app inhibitor check.
+  property string appInhibitorError: ""
   // Why the last chassis check failed; empty once a check answers.
   property string chassisCheckError: ""
   // A failed chassis check keeps a laptops-only policy off: no attempt runs,
   // so an attempt's error is older. With laptopsOnly false it keeps nothing
   // off, and the last attempt's error comes first.
-  readonly property string lastError: configuration.error || stayAwakeError || inhibitorError || (policy.laptopsOnly ? chassisCheckError || processError : processError || chassisCheckError)
+  readonly property string lastError: configuration.error || stayAwakeError || inhibitorError || appInhibitorError || (policy.laptopsOnly ? chassisCheckError || processError : processError || chassisCheckError)
   property bool unloading: false
   property bool stayAwakeStateKnown: false
   property bool stayAwakeObserved: false
   property bool lastStayAwake: false
 
-  // One sleep attempt at a time: probing sleep actions, checking inhibitors,
-  // locking, rechecking inhibitors, suspending.
+  // One sleep attempt at a time: probing sleep actions, checking logind and
+  // app inhibitors, locking, rechecking both, suspending.
   property string phase: "idle"
   property string attemptSource: ""
   // Incremented whenever user activity resumes, so an attempt started in an
@@ -93,6 +104,10 @@ Item {
   property string deferredReason: ""
   property string lastLockResult: ""
   property string blockInhibited: ""
+  // The last app inhibitor check: its state ("" before the first, see
+  // Policy.readAppInhibitors, or "failed") and the apps it listed.
+  property string appInhibitorState: ""
+  property var appInhibitors: []
   property int failureStreak: 0
   // Failure notifications are shown once per idle period.
   property var notified: ({})
@@ -242,9 +257,56 @@ Item {
       scheduleRetry()
       return
     }
+    // Apps that hold org.freedesktop.ScreenSaver are asked next, in the same
+    // check before locking or after it.
+    root.phase = root.phase === "rechecking" ? "rechecking-apps" : "checking-apps"
+    checkAppInhibitors()
+  }
+
+  // Reset before the start, like the other probes: a start that fails never
+  // reports running.
+  function checkAppInhibitors() {
+    appInhibitorProbe.exitSeen = false
+    appInhibitorProbe.startedAt = Date.now()
+    appInhibitorProbe.running = true
+  }
+
+  // `cut`: the idle status ran past appInhibitorOutputLimit, no answer.
+  function afterAppInhibitorCheck(exitCode, timedOut, text, errorText, cut) {
+    if (root.unloading)
+      return
+    var check = timedOut ? {
+      ok: false,
+      error: "no answer within " + root.appInhibitorTimeoutSec + " seconds"
+    } : exitCode === 0 && cut ? {
+      ok: false,
+      error: "the idle status printed more than " + root.appInhibitorOutputLimit + " characters"
+    } : Policy.readAppInhibitors(exitCode, text, errorText)
+    root.appInhibitorState = check.ok ? check.state : "failed"
+    root.appInhibitors = check.ok ? check.inhibitors : []
+    root.appInhibitorError = check.ok ? "" : "Couldn't check app inhibitors: " + check.error
+    if (!stillIdle(root.attemptSource, root.attemptEpoch))
+      return finishAttempt("suspend-skipped", "activity during checks")
+    if (deferForMedia())
+      return finishAttempt("suspend-deferred", "media playing")
+    // Like a failed logind check: no answer is not "no inhibitor".
+    if (!check.ok) {
+      root.deferredReason = "app-inhibitor-check-failed"
+      finishAttempt("suspend-deferred", root.appInhibitorError)
+      scheduleRetry()
+      return
+    }
+    if (check.state === "inhibited") {
+      root.deferredReason = "app-inhibited"
+      finishAttempt("suspend-deferred", "app inhibitor: " + check.inhibitors.map(function (inhibitor) {
+        return inhibitor.app || "unnamed app"
+      }).join(", "))
+      scheduleRetry()
+      return
+    }
     // The second check runs after locking, right before sleeping: an
     // inhibitor taken while the lock was coming up still keeps us awake.
-    if (root.phase === "rechecking") {
+    if (root.phase === "rechecking-apps") {
       runSuspend()
     } else if (root.policy.lockBeforeSuspend) {
       root.phase = "locking"
@@ -467,6 +529,8 @@ Item {
       suspendRunning: suspendProcess.running,
       deferredReason: root.deferredReason,
       blockInhibited: root.blockInhibited,
+      appInhibitorState: root.appInhibitorState,
+      appInhibitors: root.appInhibitors,
       lastLockResult: root.lastLockResult,
       failureStreak: root.failureStreak,
       retryScheduled: retryTimer.running,
@@ -861,6 +925,41 @@ Item {
     }
   }
 
+  // Apps holding an org.freedesktop.ScreenSaver inhibit (a browser playing
+  // video, a presentation), as the stock idle service lists them. They turn
+  // its screensaver and lock off but not this plugin's idle monitors.
+  Process {
+    id: appInhibitorProbe
+    property bool exitSeen: false
+    property double startedAt: 0
+    command: ["timeout", "--kill-after=1s", root.appInhibitorTimeoutSec + "s", "omarchy-shell", "idle", "status"]
+    stdout: FoamyBoundedCollector {
+      id: appInhibitorOutput
+      limit: root.appInhibitorOutputLimit
+    }
+    stderr: FoamyBoundedCollector {
+      id: appInhibitorErrorOutput
+      limit: root.outputLimit
+    }
+    onStarted: {
+      appInhibitorOutput.clear()
+      appInhibitorErrorOutput.clear()
+    }
+    // Not running without an exit: the check couldn't start (no exited()).
+    onRunningChanged: {
+      if (root.unloading || running || exitSeen)
+        return
+      exitSeen = true
+      root.afterAppInhibitorCheck(-1, false, "", "omarchy-shell couldn't start")
+    }
+    onExited: function (exitCode, exitStatus) {
+      if (root.unloading)
+        return
+      appInhibitorProbe.exitSeen = true
+      root.afterAppInhibitorCheck(exitCode, Policy.stoppedAtDeadline(exitCode, exitStatus !== 0, Date.now() - appInhibitorProbe.startedAt, root.appInhibitorTimeoutSec * 1000), appInhibitorOutput.text, appInhibitorErrorOutput.text, appInhibitorOutput.truncated)
+    }
+  }
+
   // Lock through the public lock interface (foamy.lock or the stock lock) and
   // wait for ext-session-lock to report the session secure, like Omarchy's
   // pre-suspend omarchy-system-sleep-lock does. Prints secure, missing-pam
@@ -955,7 +1054,7 @@ Item {
     configFile.watchChanges = false
     stayAwakeParentWatcher.watchChanges = false
     stayAwakeWatcher.watchChanges = false
-    for (const proc of [stayAwakeDirEnsure, stayAwakeProbe, chassisProbe, actionProbe, inhibitorProbe, lockProcess, suspendProcess]) {
+    for (const proc of [stayAwakeDirEnsure, stayAwakeProbe, chassisProbe, actionProbe, inhibitorProbe, appInhibitorProbe, lockProcess, suspendProcess]) {
       if (proc.running)
         proc.running = false
     }

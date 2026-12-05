@@ -185,6 +185,47 @@ function readBlockInhibited(exitCode, text, errorText) {
   return { ok: true, value: reply.data, error: "" }
 }
 
+// The app inhibitor check's result: `omarchy-shell idle status`, the stock
+// idle service's status. From Omarchy 4.6 it lists in appInhibitors the apps
+// holding an org.freedesktop.ScreenSaver inhibit (browsers and players; the
+// service owns that D-Bus name and turns its own idle timers off while any is
+// held). Returns { ok, state, inhibitors, error }:
+// - "inhibited" or "none" from a 4.6 reply; inhibitors lists who (app and
+//   reason through errorLine, as they come from any app on the session bus);
+// - "unsupported": a reply without appInhibitors, Omarchy 4.5, where nothing
+//   owns the D-Bus name, so no such inhibit can be held;
+// - "no-idle-service": omarchy-shell's "Target not found.", the stock idle
+//   service isn't loaded and its helper with it, so again nothing owns it;
+// - ok false for anything else (the shell not responding, a reply that isn't
+//   the status object). A failed check never reads as "none". A check
+//   stopped at its deadline or cut at the output bound is the caller's.
+function readAppInhibitors(exitCode, text, errorText) {
+  if (exitCode !== 0) {
+    var detail = errorLine(errorText)
+    if (exitCode === 1 && String(errorText || "").trim() === "Target not found.") return { ok: true, state: "no-idle-service", inhibitors: [], error: "" }
+    return { ok: false, state: "", inhibitors: [], error: detail || "omarchy-shell exited " + exitCode }
+  }
+  var reply = null
+  try { reply = JSON.parse(text) } catch (error) { reply = null }
+  if (!reply || typeof reply !== "object" || Array.isArray(reply))
+    return { ok: false, state: "", inhibitors: [], error: "the idle status didn't parse" }
+  if (!Object.prototype.hasOwnProperty.call(reply, "appInhibitors")) {
+    // 4.5 reports a screensaver window count. An incomplete 4.6 reply must defer sleep.
+    if (typeof reply.enabled === "boolean" && Number.isInteger(reply.screensaverWindows) && reply.screensaverWindows >= 0)
+      return { ok: true, state: "unsupported", inhibitors: [], error: "" }
+    return { ok: false, state: "", inhibitors: [], error: "the idle status has no inhibitor information" }
+  }
+  var list = reply.appInhibitors
+  if (!Array.isArray(list))
+    return { ok: false, state: "", inhibitors: [], error: "the idle status's appInhibitors isn't a list" }
+  // Every entry counts, even one this can't describe: it is still an inhibit.
+  var inhibitors = list.map(function(entry) {
+    var item = entry && typeof entry === "object" ? entry : {}
+    return { app: errorLine(typeof item.app === "string" ? item.app : ""), reason: errorLine(typeof item.reason === "string" ? item.reason : "") }
+  })
+  return { ok: true, state: inhibitors.length ? "inhibited" : "none", inhibitors: inhibitors, error: "" }
+}
+
 // Answers from logind's Can* methods: "yes", "challenge" (allowed after
 // authentication), "no", "na". Unknown answers (probe failed) are trusted
 // and left to systemctl. An unavailable action falls back to suspend.
@@ -228,6 +269,7 @@ if (typeof module !== "undefined") module.exports = {
   sameConfiguration: sameConfiguration, parsesAsJson: parsesAsJson, mediaPlaying: mediaPlaying,
   blockedByInhibitor: blockedByInhibitor, chooseAction: chooseAction, retryDelayMs: retryDelayMs,
   sleptDuring: sleptDuring, parseActionSupport: parseActionSupport, readBlockInhibited: readBlockInhibited,
+  readAppInhibitors: readAppInhibitors,
   errorLine: errorLine, escapeMarkup: escapeMarkup,
   ACTIONS: ACTIONS, CHOICES: CHOICES, CAN_METHODS: CAN_METHODS
 }
