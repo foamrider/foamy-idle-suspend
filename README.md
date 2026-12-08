@@ -122,12 +122,24 @@ When the configured idle timeout expires, the plugin:
 2. locks the screen through the public lock interface (`omarchy-shell lock lock`,
    answered by the stock lock or a replacement such as Foamy Lock) and waits up
    to about ten seconds for `omarchy-shell lock status` to report `secure`
-   (`lockBeforeSuspend`). This is in addition to Omarchy's own lock-before-sleep
-   service, so the computer never sleeps unlocked if that service is not running;
+   (`lockBeforeSuspend`). The plugin performs this check independently of
+   Omarchy's own lock-before-sleep service;
 3. checks media and both kinds of inhibitor again (they may have started while
-   the screen was locking) and then calls `systemctl` with the selected sleep
-   action. With `lockBeforeSuspend: false` the inhibitors are checked once,
+   the screen was locking), confirms the lock is still secure, and calls
+   `systemctl` with the selected sleep action. The lock status must be a
+   complete JSON object within 1 MiB. With `lockBeforeSuspend: false` the inhibitors are checked once,
    right before that call.
+
+During an attempt the plugin subscribes to logind inhibitor changes before
+reading `BlockInhibited`. If it observes a change before dispatch, it drops
+that attempt and retries while still idle. If the subscription fails to start,
+ends early, or exceeds its 65,536-character output budget, sleep also waits. Thus the final lock confirmation can remain the last external check.
+
+Logind checks sleep inhibitors when handling an explicit sleep request. Its
+idle inhibitors apply to logind's own automatic idle action. The plugin
+enforces idle and app inhibitors itself. The lock service, inhibitor service
+and sleep request have separate interfaces. A change after a check, or a
+signal still in transit at dispatch, can fall between them.
 
 If the lock or the sleep request fails (including a `systemctl` that can't
 start, or one still running after a minute awake; time asleep doesn't count),
@@ -144,11 +156,12 @@ behind the lock.
 ### Applying settings
 
 Edits to `shell.json` reload automatically. Missing options use defaults;
-invalid options or unreadable configuration pause automatic sleep and report
-an error. A malformed override never silently enables a different sleep policy.
+invalid options, an unreadable file, or a file larger than 1 MiB pause
+automatic sleep and report an error. A malformed override never silently enables a different sleep policy.
 Keys on the entry that aren't settings (a typo such as `batterytimeoutSec`
 leaves `batteryTimeoutSec` at its default) don't make it invalid; status lists
-them as `unknownKeys`, and the shell log names them (`config-unknown-keys`).
+up to eight names as `unknownKeys`, and the shell log names them (`config-unknown-keys`).
+Each name takes at most 200 characters on one line. A final `…` marks additional names.
 Writes that do not change this plugin's settings (bar edits, other plugins) do
 not restart the idle countdown. A file that is momentarily not JSON at all,
 as when a tool rewrites it in place (`jq … > shell.json`), keeps the settings
@@ -216,7 +229,8 @@ The runtime test targets Omarchy 4.5 and loads the installed
 `shell/Commons` directory to run it against that tree.
 
 The runtime test uses a temporary home with mocked power, idle events, and
-system commands (bash stand-ins reached by absolute path). It tests real Quickshell configuration watching and process
+system commands (bash stand-ins reached by absolute path). A private D-Bus
+daemon delivers synthetic logind inhibitor changes to the real subscription. It tests real Quickshell configuration watching and process
 handling, including invalid settings, failed, hung and unstartable sleep
 requests, status commands that can't start, and commands that print more than
 the service keeps. It requires

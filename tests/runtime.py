@@ -237,15 +237,24 @@ case $name in
     fi ;;
   omarchy-shell)
     if [[ $1 == lock && $2 == status ]]; then
+      if [[ -e $home/final-check-ready && -e $home/hold-final-status ]]; then
+        touch "$home/final-status-held"
+        while [[ -e $home/hold-final-status ]]; do sleep 0.01; done
+      fi
       if [[ -e $home/lock-requested && ! -e $home/lock-hold ]]; then touch "$home/locked"; fi
       secure=false requested=false
       [[ -e $home/locked ]] && secure=true requested=true
       [[ -e $home/lock-requested ]] && requested=true
       printf '{"secure": %s, "requested": %s}\n' "$secure" "$requested"
+      if [[ -e $home/fail-final-status && -e $home/final-check-ready ]]; then exit 7; fi
     elif [[ $1 == idle && $2 == status ]]; then
       # The stock idle service's status. Each read is counted in app-checks,
       # not in calls: the tests count lock requests there.
       echo x >> "$home/app-checks"
+      if [[ -e $home/locked ]]; then
+        if [[ -e $home/unlock-during-inhibitors ]]; then rm -f "$home/locked" "$home/lock-requested"; fi
+        if [[ -e $home/hold-final-status || -e $home/fail-final-status ]]; then touch "$home/final-check-ready"; fi
+      fi
       if [[ -e $home/idle-hang ]]; then
         # Ignores SIGTERM: only timeout's --kill-after stops it.
         trap '' TERM
@@ -314,7 +323,11 @@ for wrapper in (inhibit_timeout, probe_timeout, lock_timeout, chassis_timeout, a
     # blank characters, twice what the service keeps. Every reader skips
     # blank space, so read whole, the command's usual answer would count.
     wrapper.write_text(
-        '#!/bin/bash\n[[ -e $HOME/flood-${0##*/} ]] || exec timeout "$@"\n'
+        "#!/bin/bash\n"
+        "if [[ ${0##*/} == lock-timeout && -e $HOME/lock-probe-output ]]; then\n"
+        '  cat "$HOME/lock-probe-output"; code=$(< "$HOME/lock-probe-code")\n'
+        '  if [[ $code == crash ]]; then kill -KILL "$$"; fi; exit "$code"\n'
+        'fi\n[[ -e $HOME/flood-${0##*/} ]] || exec timeout "$@"\n'
         'timeout "$@"\nstatus=$?\nprintf "%8192s\\n" ""\nexit $status\n'
     )
     wrapper.chmod(0o755)
@@ -324,9 +337,8 @@ for wrapper in (inhibit_timeout, probe_timeout, lock_timeout, chassis_timeout, a
 # The kit's isolation for a qs the test starts itself: no Omarchy bin
 # directory or AppImage entry ($APPDIR) on PATH or LD_LIBRARY_PATH, dead
 # audio, system-bus and session-bus addresses, and no display variables. The
-# test needs no bus (qs ipc uses a socket under XDG_RUNTIME_DIR). Every
-# command the service runs is a mock reached by absolute path (above), so
-# nothing reaches logind or the desktop.
+# inhibitor subscription uses a private bus without service activation.
+# All lock, power and inhibitor queries still use the mocks above.
 env = hostenv.isolate(
     dict(
         os.environ,
@@ -347,7 +359,7 @@ env.update(
     XDG_STATE_HOME=str(base / ".local/state"),
     XDG_CACHE_HOME=str(base / ".cache"),
     XDG_DATA_HOME=str(base / ".local/share"),
-    DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={sockets}/no-system-bus",
+    DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={sockets}/system-bus",
     PULSE_SERVER=f"unix:{sockets}/no-pulse",
     PIPEWIRE_REMOTE=f"{sockets}/no-pipewire",
 )
@@ -444,6 +456,30 @@ def active(battery=True):
         (base / name).unlink(missing_ok=True)
 
 
+# Deny privileged monitoring as a normal system bus does. dbus-monitor
+# subscribes through ordinary match rules. Hide the short-lived fixture
+# sender's ownership changes: only its inhibitor property signal can
+# invalidate the lock confirmation in this test.
+bus_config = base / "bus.conf"
+bus_config.write_text(f"""<busconfig>
+  <type>system</type><listen>{env["DBUS_SYSTEM_BUS_ADDRESS"]}</listen><auth>EXTERNAL</auth>
+  <policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/>
+    <deny send_interface="org.freedesktop.DBus.Monitoring"/>
+    <deny receive_sender="org.freedesktop.DBus" receive_interface="org.freedesktop.DBus" receive_member="NameOwnerChanged"/>
+  </policy>
+</busconfig>""")
+
+
+def start_private_bus():
+    return hostenv.ProcessGroup(
+        ["dbus-daemon", f"--config-file={bus_config}", "--nofork", "--nopidfile"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+private_bus = start_private_bus()
 write_config()
 log = (base / "runtime.log").open("w")
 passed = False
@@ -451,6 +487,7 @@ passed = False
 # Processes started, where Popen.terminate() reached qs alone.
 process = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
 try:
+    assert harness.wait_for((sockets / "system-bus").exists, 5), "private system bus did not start"
     value = wait_for(lambda s: s["enabled"] and s["chassisLoaded"] and s["actionSupport"])
     try:
         wait_for(lambda _s: False, 0, None)
@@ -592,6 +629,35 @@ try:
     assert "JSON" in value["lastError"] and not value["enabled"], value
     write_config()
     wait_for(lambda s: s["configValid"] and s["policy"]["acTimeoutSec"] is None)
+    # Include multibyte text so a character count cannot stand in for the byte cap.
+    limit = 1024 * 1024
+    raw = json.dumps(
+        {"version": 1, "plugins": [{"id": "foamy.idle-suspend", "acTimeoutSec": 77}], "label": "ø" * 100},
+        ensure_ascii=False,
+    ).encode()
+    replacement = config.with_suffix(".new")
+    replacement.write_bytes(raw.ljust(limit, b" "))
+    replacement.replace(config)
+    wait_for(lambda s: s["configValid"] and s["policy"]["acTimeoutSec"] == 77)
+
+    # Linux accounts for reads by the service and its reaped helpers here.
+    # A post-buffering size check would still read the entire large file.
+    def service_bytes_read():
+        counters = pathlib.Path(f"/proc/{process.pid}/io").read_text().splitlines()
+        return int(dict(line.split(": ") for line in counters)["rchar"])
+
+    for size in (limit + 1, 32 * limit):
+        with replacement.open("wb") as output:
+            output.write(raw.ljust(limit + 1, b" "))
+            output.truncate(size)
+        before = service_bytes_read()
+        replacement.replace(config)
+        value = wait_for(lambda s: not s["configValid"], message="accepted a shell.json over the byte limit")
+        assert not value["enabled"] and "1048576" in value["lastError"], value
+        if size > limit + 1:
+            assert service_bytes_read() - before < size, "read the entire oversized shell.json before rejecting it"
+        write_config()
+        wait_for(lambda s: s["configValid"] and s["enabled"])
     # Media playback defers sleep until it stops.
     ipc("test", "playing", True)
     count = len(sleep_calls())
@@ -737,7 +803,7 @@ try:
     app_checks = base / "app-checks"
 
     def app_check_count():
-        return len(app_checks.read_text()) if app_checks.exists() else 0
+        return len(app_checks.read_text().splitlines()) if app_checks.exists() else 0
 
     firefox = [{"app": "Firefox", "reason": "video-playing"}]
     app_inhibitors.write_text(json.dumps(firefox))
@@ -924,6 +990,117 @@ try:
     lock_timeout.chmod(0o755)
     wait_for(lambda s: len(sleep_calls()) >= count + 1)
     active()
+    # An affirmative word counts only in a successful, complete probe reply.
+    probe_output = base / "lock-probe-output"
+    for code, output in [(7, "secure\n"), ("crash", "secure\n"), (0, "unexpected\nsecure\n")]:
+        count = len(sleep_calls())
+        checks = app_check_count()
+        probe_output.write_text(output)
+        (base / "lock-probe-code").write_text(str(code))
+        ipc("test", "state", True, True, False)
+        value = wait_for(lambda s, count=count: s["failureStreak"] or len(sleep_calls()) > count)
+        assert len(sleep_calls()) == count, f"slept after invalid lock confirmation {(code, output)!r}"
+        assert value["lastLockResult"] == "probe-failed" and value["retryScheduled"], value
+        assert app_check_count() == checks + 1, "accepted the invalid lock reply and started the second inhibitor pass"
+        active()
+    probe_output.unlink()
+    # The lock is released as the second app inhibitor check answers.
+    count = len(sleep_calls())
+    for condition in ("unlock-during-inhibitors", "fail-final-status"):
+        flag = base / condition
+        flag.touch()
+        ipc("test", "state", True, True, False)
+        value = wait_for(lambda s, count=count: s["failureStreak"] or len(sleep_calls()) > count)
+        assert len(sleep_calls()) == count, f"slept without fresh lock confirmation ({condition})"
+        assert value["lastLockResult"] != "secure" and value["retryScheduled"], value
+        flag.unlink()
+        (base / "final-check-ready").unlink(missing_ok=True)
+        wait_for(lambda _s, count=count: len(sleep_calls()) > count, "a fresh secure lock did not recover sleep")
+        active()
+        count = len(sleep_calls())
+    # Activity and media can also change while the final status call is in flight.
+    for event in ("input", "playback"):
+        count = len(sleep_calls())
+        hold_final = base / "hold-final-status"
+        held_final = base / "final-status-held"
+        hold_final.touch()
+        ipc("test", "state", True, True, False)
+        wait_for(lambda _s, held=held_final, count=count: held.exists() or len(sleep_calls()) > count)
+        assert held_final.exists(), "sleep skipped the final lock status read"
+        if event == "input":
+            ipc("test", "input", True)
+        else:
+            ipc("test", "playing", True)
+        hold_final.unlink()
+        wait_for(lambda s: s["phase"] == "idle")
+        assert len(sleep_calls()) == count, f"slept after {event} during final confirmation"
+        active()
+        ipc("test", "playing", False)
+        held_final.unlink()
+        (base / "final-check-ready").unlink()
+
+    # Observe real signals on the private bus while the last lock call is
+    # held. An acquire/release pair also invalidates the sampled permission.
+    def invalidate_block_inhibited():
+        subprocess.run(
+            [
+                "dbus-send",
+                "--system",
+                "--sender=org.freedesktop.login1",
+                "--type=signal",
+                "/org/freedesktop/login1",
+                "org.freedesktop.DBus.Properties.PropertiesChanged",
+                "string:org.freedesktop.login1.Manager",
+                "dict:string:variant:",
+                "array:string:BlockInhibited",
+            ],
+            env=env,
+            check=True,
+            timeout=2,
+        )
+
+    for release_early in (False, True):
+        count = len(sleep_calls())
+        hold_final.touch()
+        ipc("test", "state", True, True, False)
+        wait_for(lambda _s: held_final.exists())
+        late_blocker = base / "block-inhibited"
+        late_blocker.write_text("idle")
+        invalidate_block_inhibited()
+        if release_early:
+            late_blocker.unlink()
+            invalidate_block_inhibited()
+        hold_final.unlink()
+        reason = "inhibitors-changed" if release_early else "inhibited"
+        value = wait_for(
+            lambda s, reason=reason, count=count: s["deferredReason"] == reason or len(sleep_calls()) > count
+        )
+        assert len(sleep_calls()) == count, "dispatched using inhibitor evidence that changed during final lock status"
+        assert value["retryScheduled"] and value["blockInhibited"] == ("" if release_early else "idle"), value
+        late_blocker.unlink(missing_ok=True)
+        wait_for(
+            lambda _s, count=count: len(sleep_calls()) > count,
+            "releasing the late idle inhibitor did not recover sleep",
+        )
+        active()
+        held_final.unlink()
+        (base / "final-check-ready").unlink()
+    count = len(sleep_calls())
+    hold_final.touch()
+    ipc("test", "state", True, True, False)
+    wait_for(lambda _s: held_final.exists())
+    private_bus.stop()
+    hold_final.unlink()
+    value = wait_for(lambda s: "lost the logind inhibitor watch" in s["lastError"] or len(sleep_calls()) > count)
+    assert len(sleep_calls()) == count and value["retryScheduled"], "dispatched after losing the inhibitor watch"
+    wait_for(lambda s: "couldn't subscribe" in s["lastError"])
+    assert len(sleep_calls()) == count, "dispatched with the inhibitor watch unavailable"
+    private_bus = start_private_bus()
+    wait_for(lambda _s: len(sleep_calls()) > count, "restored inhibitor watch did not recover sleep")
+    active()
+    held_final.unlink()
+    (base / "final-check-ready").unlink()
+    print("PASS: late idle inhibitors, release during confirmation, subscription loss and recovery")
     count = len(sleep_calls())
     write_config(lockBeforeSuspend=False)
     wait_for(lambda s: s["policy"]["lockBeforeSuspend"] is False)
@@ -1541,6 +1718,7 @@ try:
     passed = True
 finally:
     process.stop()
+    private_bus.stop()
     log.close()
     shutil.rmtree(sockets, ignore_errors=True)
     if passed:
