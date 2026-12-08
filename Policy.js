@@ -29,9 +29,16 @@ var CAN_METHODS = {
 // setting at its default, which would otherwise go unnoticed.
 function unknownKeys(entry) {
   var known = defaults()
-  return Object.keys(entry).filter(function(key) {
-    return key !== "id" && !Object.prototype.hasOwnProperty.call(known, key)
-  }).sort()
+  var names = []
+  for (var key of Object.keys(entry).sort()) {
+    if (key === "id" || Object.prototype.hasOwnProperty.call(known, key)) continue
+    if (names.length === 8) {
+      names.push("…")
+      break
+    }
+    names.push(errorLine(key))
+  }
+  return names
 }
 
 function parseConfig(text) {
