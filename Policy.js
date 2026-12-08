@@ -29,9 +29,16 @@ var CAN_METHODS = {
 // setting at its default, which would otherwise go unnoticed.
 function unknownKeys(entry) {
   var known = defaults()
-  return Object.keys(entry).filter(function(key) {
-    return key !== "id" && !Object.prototype.hasOwnProperty.call(known, key)
-  }).sort()
+  var names = []
+  for (var key of Object.keys(entry).sort()) {
+    if (key === "id" || Object.prototype.hasOwnProperty.call(known, key)) continue
+    if (names.length === 8) {
+      names.push("…")
+      break
+    }
+    names.push(errorLine(key))
+  }
+  return names
 }
 
 function parseConfig(text) {
@@ -51,12 +58,11 @@ function parseConfig(text) {
     for (var key in policy) {
       if (entry[key] !== undefined) policy[key] = entry[key]
     }
-    for (var i = 0; i < 2; i++) {
-      var name = i === 0 ? "batteryTimeoutSec" : "acTimeoutSec"
+    for (var name of ["batteryTimeoutSec", "acTimeoutSec"]) {
       var value = policy[name]
       if (value === null) continue
       // Keep seconds-to-milliseconds conversion within a signed 32-bit value.
-      if (typeof value !== "number" || !isFinite(value) || Math.floor(value) !== value
+      if (!Number.isInteger(value)
           || value <= 0 || value > 2147483)
         throw new Error(name + " must be null or an integer from 1 to 2147483; null disables sleep")
     }
@@ -127,10 +133,13 @@ function parseActionSupport(text) {
     var space = lines[i].indexOf(" ")
     if (space < 0) continue
     var method = lines[i].slice(0, space)
-    var answer = ""
-    try { answer = String(JSON.parse(lines[i].slice(space + 1)).data[0] || "") } catch (error) { answer = "" }
+    var reply
+    try { reply = JSON.parse(lines[i].slice(space + 1)) } catch (error) { continue }
+    if (!reply || reply.type !== "s" || !Array.isArray(reply.data) || reply.data.length !== 1) continue
+    var answer = reply.data[0]
+    if (["yes", "no", "challenge", "na"].indexOf(answer) === -1) continue
     for (var a = 0; a < ACTIONS.length; a++) {
-      if (CAN_METHODS[ACTIONS[a]] === method && answer) answers[ACTIONS[a]] = answer
+      if (CAN_METHODS[ACTIONS[a]] === method) answers[ACTIONS[a]] = answer
     }
   }
   return answers

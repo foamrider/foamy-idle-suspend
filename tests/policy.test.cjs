@@ -29,6 +29,18 @@ test('unknown keys are listed without changing validity', () => {
   assert.equal(Policy.sameConfiguration(typo, parse({ zeta: 2, alpha: false, batterytimeoutSec: 1 })), true);
 });
 
+test('unknown key diagnostics bound both the number and size of reported names', () => {
+  const settings = {};
+  for (let n = 0; n < 20; n++) settings['x'.repeat(300) + n] = null;
+  const config = parse(settings);
+  assert.equal(config.valid, true);
+  assert.equal(config.unknownKeys.length, 9);
+  assert.equal(config.unknownKeys.at(-1), '…');
+  for (const key of config.unknownKeys.slice(0, -1)) {
+    assert.equal(key, 'x'.repeat(199) + '…');
+  }
+});
+
 test('independent power timeouts and supported sleep actions are configurable', () => {
   for (const suspendAction of ['auto', 'suspend', 'hibernate', 'hybrid-sleep', 'suspend-then-hibernate']) {
     const result = parse({ batteryTimeoutSec: null, acTimeoutSec: 1800, laptopsOnly: false, suspendAction });
@@ -192,6 +204,8 @@ test('logind action answers are read per Can* method; failed or malformed calls 
   // The probe prints "{}" for a call that failed; that action is left to systemctl.
   assert.deepEqual(Policy.parseActionSupport('CanSuspend {}\nCanHibernate ' + reply('na')), { hibernate: 'na' });
   for (const text of ['', null, undefined, 'CanSuspend', 'CanSuspend {', 'CanSuspend null', 'CanSuspend ' + reply(''),
+    'CanSuspend ' + reply(['yes']), 'CanSuspend ' + reply('unknown'),
+    'CanSuspend {"type":"as","data":["yes"]}', 'CanSuspend {"type":"s","data":["yes","no"]}',
     'CanReboot ' + reply('yes'), 'canSuspend ' + reply('yes')])
     assert.deepEqual(Policy.parseActionSupport(text), {}, String(text));
 });

@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -201,8 +202,9 @@ Item {
       notifyOnce("unavailable", FoamyI18n.t("Sleep isn't available"), FoamyI18n.t("This computer reports that it can't suspend, so automatic sleep is off."))
       return
     }
-    root.phase = "checking"
-    checkInhibitors()
+    // Subscribe before taking the snapshot that authorizes this attempt.
+    root.phase = "watching-inhibitors"
+    inhibitorWatch.active = true
   }
 
   // Media can start (remote control, a timer) while the asynchronous checks
@@ -257,6 +259,14 @@ Item {
       scheduleRetry()
       return
     }
+    if (root.phase === "inhibitors-changed") {
+      // The diagnostic read found the blocker already released. A retry
+      // starts with fresh lock and inhibitor evidence.
+      root.deferredReason = "inhibitors-changed"
+      finishAttempt("suspend-deferred", "logind inhibitors changed during checks")
+      scheduleRetry()
+      return
+    }
     // Apps that hold org.freedesktop.ScreenSaver are asked next, in the same
     // check before locking or after it.
     root.phase = root.phase === "rechecking" ? "rechecking-apps" : "checking-apps"
@@ -306,10 +316,10 @@ Item {
     }
     // The second check runs after locking, right before sleeping: an
     // inhibitor taken while the lock was coming up still keeps us awake.
-    if (root.phase === "rechecking-apps") {
-      runSuspend()
-    } else if (root.policy.lockBeforeSuspend) {
-      root.phase = "locking"
+    if (root.policy.lockBeforeSuspend) {
+      // Inhibitor checks can outlast the lock. Only read its status on the
+      // second pass, so a released lock ends this attempt.
+      root.phase = root.phase === "rechecking-apps" ? "confirming-lock" : "locking"
       // Reset before the start: a start that fails never reports running.
       lockProcess.exitSeen = false
       lockProcess.running = true
@@ -327,6 +337,8 @@ Item {
     if (result === "secure") {
       if (deferForMedia())
         return finishAttempt("suspend-deferred", "media playing")
+      if (root.phase === "confirming-lock")
+        return runSuspend()
       root.phase = "rechecking"
       checkInhibitors()
       return
@@ -349,9 +361,20 @@ Item {
     // Keep the idle countdown armed during a read, but wait for any queued
     // successor before committing sleep with the last known value.
     if (stayAwakeProbe.running || root.stateRefreshPending) {
+      inhibitorWatch.active = false
       root.phase = "waiting-stay-awake"
       return
     }
+    if (!inhibitorWatch.monitor || !inhibitorWatch.monitor.healthy)
+      return root.afterInhibitorCheck(-1, false, "", "lost the logind inhibitor watch")
+    if (inhibitorWatch.monitor.invalidated) {
+      // Never commit this attempt. Read once to report the current blocker.
+      inhibitorWatch.active = false
+      root.phase = "inhibitors-changed"
+      checkInhibitors()
+      return
+    }
+    inhibitorWatch.active = false
     root.phase = "suspending"
     root.processError = ""
     // No polkit prompt: logind can answer "challenge" (a sleep inhibitor
@@ -407,6 +430,7 @@ Item {
   }
 
   function finishAttempt(event, details) {
+    inhibitorWatch.active = false
     root.phase = "idle"
     logEvent(event, details)
     var pending = root.pendingSource
@@ -624,7 +648,7 @@ Item {
       if (root.unloading)
         return
       root.configReread = true
-      configFile.reload()
+      root.readConfiguration()
     }
   }
 
@@ -636,21 +660,60 @@ Item {
     path: root.configPath
     watchChanges: true
     printErrors: false
-    // The last configuration stays in force while the file is re-read.
-    onFileChanged: reload()
-    onLoaded: if (!root.unloading)
-      root.configLoaded(text())
-    onLoadFailed: {
-      if (root.unloading)
-        return
-      configRereadTimer.stop()
-      root.configReread = false
-      root.applyConfiguration({
-        valid: false,
-        settings: Policy.defaults(),
-        error: "Cannot read " + root.configPath,
-        unknownKeys: []
-      })
+    preload: false
+    onFileChanged: root.readConfiguration()
+  }
+
+  // head bounds the pipe itself. Keep one extra byte to distinguish a file
+  // exactly at the limit from an oversized file with a valid JSON prefix.
+  readonly property int configByteLimit: 1048576
+  property bool configReadPending: false
+
+  function readConfiguration() {
+    if (root.unloading)
+      return
+    if (configReader.running) {
+      root.configReadPending = true
+      return
+    }
+    root.configReadPending = false
+    configReader.exitSeen = false
+    configReader.running = true
+  }
+
+  function configurationRead(ok) {
+    if (root.unloading)
+      return
+    // A write during this read supersedes both its result and its errors.
+    if (root.configReadPending)
+      return root.readConfiguration()
+    if (ok && configOutput.data.byteLength <= root.configByteLimit)
+      return root.configLoaded(configOutput.text)
+    configRereadTimer.stop()
+    root.configReread = false
+    root.applyConfiguration({
+      valid: false,
+      settings: Policy.defaults(),
+      error: ok ? "shell.json exceeds " + root.configByteLimit + " bytes" : "Cannot read " + root.configPath,
+      unknownKeys: []
+    })
+  }
+
+  Process {
+    id: configReader
+    property bool exitSeen: false
+    command: ["timeout", "--kill-after=1s", "3s", "head", "-c", String(root.configByteLimit + 1), "--", root.configPath]
+    stdout: StdioCollector {
+      id: configOutput
+      waitForEnd: true
+    }
+    onExited: function (exitCode, exitStatus) {
+      exitSeen = true
+      root.configurationRead(exitStatus === 0 && exitCode === 0)
+    }
+    onRunningChanged: if (!running && !exitSeen) {
+      exitSeen = true
+      root.configurationRead(false)
     }
   }
 
@@ -891,6 +954,50 @@ Item {
     }
   }
 
+  // One subscription per attempt. dbus-monitor dispatches NameAcquired
+  // after it has installed its matches, including on an unprivileged bus.
+  // Once subscribed, each remaining probe already has its own deadline.
+  Loader {
+    id: inhibitorWatch
+    active: false
+    readonly property InhibitorMonitor monitor: item as InhibitorMonitor
+    onLoaded: monitor.running = true
+    sourceComponent: InhibitorMonitor {}
+  }
+
+  Timer {
+    interval: root.inhibitorTimeoutSec * 1000
+    running: root.phase === "watching-inhibitors"
+    onTriggered: if (!root.unloading)
+      root.afterInhibitorCheck(-1, false, "", "timed out subscribing to logind inhibitor changes")
+  }
+
+  component InhibitorMonitor: Process {
+    id: watch
+    readonly property bool subscribed: /^signal [^\n]*sender=org\.freedesktop\.DBus [^\n]*interface=org\.freedesktop\.DBus; member=NameAcquired\n/m.test(watchOutput.text)
+    readonly property bool healthy: running && subscribed && !watchOutput.truncated
+    // A changed value and an invalidated property both name the key.
+    // A new owner also invalidates snapshots from the old logind.
+    readonly property bool invalidated: /^ +string "BlockInhibited"\n/m.test(watchOutput.text) || /; member=NameOwnerChanged\n/.test(watchOutput.text)
+    command: ["setpriv", "--pdeathsig", "TERM", "dbus-monitor", "--system", "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.login1.Manager'", "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.login1'"]
+    stdout: FoamyBoundedCollector {
+      id: watchOutput
+      // A complete attempt keeps at most 64 Ki UTF-16 units of signal text.
+      limit: 65536
+    }
+    onHealthyChanged: {
+      if (root.unloading || !inhibitorWatch.active || inhibitorWatch.item !== watch || root.phase !== "watching-inhibitors" || !healthy)
+        return
+      root.phase = "checking"
+      root.checkInhibitors()
+    }
+    onRunningChanged: {
+      if (!running && !root.unloading && inhibitorWatch.active && inhibitorWatch.item === watch && root.phase === "watching-inhibitors")
+        root.afterInhibitorCheck(-1, false, "", "couldn't subscribe to logind inhibitor changes")
+    }
+    Component.onDestruction: running = false
+  }
+
   // Applications that hold a logind "idle" or "sleep" block inhibitor
   // (systemd-inhibit, GNOME/KDE apps) keep the computer awake.
   Process {
@@ -962,24 +1069,61 @@ Item {
 
   // Lock through the public lock interface (foamy.lock or the stock lock) and
   // wait for ext-session-lock to report the session secure, like Omarchy's
-  // pre-suspend omarchy-system-sleep-lock does. Prints secure, missing-pam
-  // or timeout.
+  // pre-suspend omarchy-system-sleep-lock does. The last check only reads
+  // status. Both passes accept one complete status object within 1 MiB.
   Process {
     id: lockProcess
     property bool exitSeen: false
-    command: ["timeout", "--kill-after=1s", "12s", "bash", "-c", 'request() { case $(timeout --kill-after=0.2s 2s omarchy-shell lock lock 2>/dev/null) in missing-pam) echo missing-pam; exit 3;; esac; }; ' + 'request; ' + 'for _ in $(seq 1 40); do ' + 'state=$(timeout --kill-after=0.2s 1s omarchy-shell lock status 2>/dev/null | jq -r \'if .secure == true then "secure" elif .requested == true then "locking" else "idle" end\' 2>/dev/null); ' + 'case $state in secure) echo secure; exit 0;; locking) ;; *) request;; esac; ' + 'sleep 0.2; done; echo timeout; exit 4']
+    command: ["timeout", "--kill-after=1s", "12s", "bash", "-c", `set -o pipefail
+      request() {
+        case $(timeout --kill-after=0.2s 2s omarchy-shell lock lock 2>/dev/null) in
+          missing-pam) echo missing-pam; exit 3 ;;
+        esac
+      }
+      read_state() {
+        local limit=1048576
+        state=$(timeout --kill-after=0.2s 1s omarchy-shell lock status 2>/dev/null |
+          head -c "$((limit + 1))" |
+          jq -Rser --argjson limit "$limit" 'select(utf8bytelength <= $limit) | fromjson |
+            if .secure == true then "secure" elif .requested == true then "locking" else "idle" end' 2>/dev/null)
+      }
+      if [[ $1 == confirming-lock ]]; then
+        if read_state && [[ $state == secure ]]; then echo secure; exit 0; fi
+        echo not-secure; exit 1
+      fi
+      request
+      for _ in {1..40}; do
+        if read_state; then
+          case $state in
+            secure) echo secure; exit 0 ;;
+            locking) sleep 0.2; continue ;;
+          esac
+        fi
+        request
+        sleep 0.2
+      done
+      echo timeout; exit 4`, "lock", root.phase]
     stdout: FoamyBoundedCollector {
       id: lockOutput
       limit: root.outputLimit
     }
     onStarted: lockOutput.clear()
-    onExited: function (exitCode) {
+    onExited: function (exitCode, exitStatus) {
       if (root.unloading)
         return
       lockProcess.exitSeen = true
-      // A reply cut at outputLimit has no last line to read: no secure lock.
-      var result = lockOutput.truncated ? "output-too-long" : String(lockOutput.text || "").trim().split("\n").pop()
-      root.afterLock(exitCode === 0 && result === "secure" ? "secure" : (result || "timeout"))
+      var result = "probe-failed"
+      if (lockOutput.truncated)
+        result = "output-too-long"
+      else if (exitStatus === 0 && exitCode === 0 && lockOutput.text === "secure\n")
+        result = "secure"
+      else if (exitStatus === 0 && exitCode === 3 && lockOutput.text === "missing-pam\n")
+        result = "missing-pam"
+      else if (exitStatus === 0 && exitCode === 1 && lockOutput.text === "not-secure\n")
+        result = "not-secure"
+      else if (exitStatus === 0 && (exitCode === 124 || exitCode === 4))
+        result = "timeout"
+      root.afterLock(result)
     }
     // Not running without an exit: the lock couldn't start (no exited()).
     // That is no secure lock, so no sleep, instead of waiting at "locking".
@@ -1040,6 +1184,7 @@ Item {
 
   Component.onCompleted: {
     logEvent("service-ready")
+    readConfiguration()
     checkChassis()
     probeActions()
     refreshStayAwakeState()
@@ -1047,6 +1192,7 @@ Item {
 
   Component.onDestruction: {
     root.unloading = true
+    inhibitorWatch.active = false
     retryTimer.stop()
     configRereadTimer.stop()
     chassisRetryTimer.stop()
@@ -1054,7 +1200,7 @@ Item {
     configFile.watchChanges = false
     stayAwakeParentWatcher.watchChanges = false
     stayAwakeWatcher.watchChanges = false
-    for (const proc of [stayAwakeDirEnsure, stayAwakeProbe, chassisProbe, actionProbe, inhibitorProbe, appInhibitorProbe, lockProcess, suspendProcess]) {
+    for (const proc of [configReader, stayAwakeDirEnsure, stayAwakeProbe, chassisProbe, actionProbe, inhibitorProbe, appInhibitorProbe, lockProcess, suspendProcess]) {
       if (proc.running)
         proc.running = false
     }
