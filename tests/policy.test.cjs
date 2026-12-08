@@ -192,6 +192,8 @@ test('logind action answers are read per Can* method; failed or malformed calls 
   // The probe prints "{}" for a call that failed; that action is left to systemctl.
   assert.deepEqual(Policy.parseActionSupport('CanSuspend {}\nCanHibernate ' + reply('na')), { hibernate: 'na' });
   for (const text of ['', null, undefined, 'CanSuspend', 'CanSuspend {', 'CanSuspend null', 'CanSuspend ' + reply(''),
+    'CanSuspend ' + reply(['yes']), 'CanSuspend ' + reply('unknown'),
+    'CanSuspend {"type":"as","data":["yes"]}', 'CanSuspend {"type":"s","data":["yes","no"]}',
     'CanReboot ' + reply('yes'), 'canSuspend ' + reply('yes')])
     assert.deepEqual(Policy.parseActionSupport(text), {}, String(text));
 });
